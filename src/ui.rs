@@ -315,6 +315,15 @@ pub struct MitmApp {
     win_state: crate::model::WindowState,
     /// 是否已经恢复过窗口状态（首帧恢复一次）
     win_restored: bool,
+
+    /// 系统托盘图标；托盘菜单事件从这里取。
+    tray: Option<crate::tray::TrayIcon>,
+    /// 点 X 是否最小化到托盘（来自设置里的「关闭到托盘」）。
+    close_to_tray: bool,
+    /// 设置弹窗里的「关闭到托盘」草稿。
+    close_to_tray_draft: bool,
+    /// close_requested 里拦截到 X 后，下一帧在 update 中隐藏窗口。
+    pending_hide: bool,
 }
 
 impl MitmApp {
@@ -375,6 +384,16 @@ impl MitmApp {
             pending_open_start_error: false,
             win_state,
             win_restored: false,
+            tray: match crate::tray::TrayIcon::new() {
+                Ok(t) => Some(t),
+                Err(e) => {
+                    eprintln!("托盘图标创建失败: {e}");
+                    None
+                }
+            },
+            close_to_tray: ui_cfg.close_to_tray,
+            close_to_tray_draft: ui_cfg.close_to_tray,
+            pending_hide: false,
         }
     }
 
@@ -1435,6 +1454,7 @@ impl MitmApp {
         let ca_dir_now = self.proxy_draft.ca_dir.clone();
         let ca_result_now = self.ca_verify_result.clone();
         let mut verify_result: Option<String> = None;
+        let mut close_to_tray_draft = self.close_to_tray_draft;
         let proxy = &mut self.proxy_draft;
         let cleanup = &mut self.cleanup_draft;
         let mut save = false;
@@ -1442,6 +1462,12 @@ impl MitmApp {
 
         ui.dialog("settings").title("设置").children(|ui| {
             ui.column().w_fill().gap(6).py(8).children(|ui| {
+                ui.text("全局").font_semibold();
+                ui.row().w_fill().gap(8).children(|ui| {
+                    ui.checkbox(&mut close_to_tray_draft, "关闭到托盘");
+                    ui.text("选中后点 X 最小化到托盘；退出请用托盘右键菜单").muted().text_sm();
+                });
+
                 ui.text("代理").font_semibold();
                 ui.row().w_fill().gap(8).children(|ui| {
                     ui.text("模式").w(90);
@@ -1532,6 +1558,9 @@ impl MitmApp {
         if save {
             self.cfg.proxy = self.proxy_draft.clone();
             self.cfg.cleanup = self.cleanup_draft.clone();
+            self.cfg.ui.close_to_tray = close_to_tray_draft;
+            self.close_to_tray = close_to_tray_draft;
+            self.close_to_tray_draft = close_to_tray_draft;
             self.save_all();
             if let Some(h) = &self.engine {
                 h.reload_rules(self.cfg.rules.clone());
@@ -1704,15 +1733,51 @@ impl App for MitmApp {
     fn close_requested(&mut self, _window: cpui::Window) -> bool {
         // 窗口关闭前把最新位置/尺寸/最大化状态写入 window-state.json。
         crate::config::save_window_state(&self.win_state);
-        true
+        if self.close_to_tray {
+            // 阻止关闭；close_requested 没有 AppControl，只能置标记并主动唤醒
+            // 下一帧 update 去 hide_window。窗口拒绝关闭后不再产生重绘事件。
+            self.pending_hide = true;
+            if let Some(waker) = &self.ui_waker {
+                waker.wake();
+            }
+            false
+        } else {
+            true
+        }
     }
 
     fn update(&mut self, app: &mut cpui::AppControl<'_>) {
-        // 保存唤醒器：引擎线程发事件时会调用它，触发本 update 去 drain 事件。
+        // 保存唤醒器：引擎和托盘线程发事件时调用它，触发本 update 去 drain。
         if self.ui_waker.is_none() {
-            self.ui_waker = Some(app.waker().clone());
+            let waker = app.waker().clone();
+            self.ui_waker = Some(waker.clone());
+            if let Some(tray) = &self.tray {
+                tray.set_waker(waker);
+            }
         }
         self.drain_events();
+
+        // 点 X 且勾选了「关闭到托盘」：隐藏窗口而不是关闭。
+        if self.pending_hide {
+            self.pending_hide = false;
+            app.hide_window(cpui::Window::MAIN);
+        }
+
+        // 托盘菜单：还原显示主窗口 / 真正退出程序。
+        if let Some(tray) = &self.tray {
+            while let Ok(event) = tray.try_recv() {
+                match event {
+                    crate::tray::TrayEvent::Restore => {
+                        app.focus_window(cpui::Window::MAIN);
+                    }
+                    crate::tray::TrayEvent::Quit => {
+                        crate::config::save_window_state(&self.win_state);
+                        app.close_window(cpui::Window::MAIN);
+                        app.quit();
+                    }
+                }
+            }
+        }
 
         // 我们覆盖了 App::update，就必须接回默认行为：窗口全关时退出事件循环。
         // 否则 X 关掉窗口后，CPUI 事件循环和后台引擎线程还活着，进程不会退出。

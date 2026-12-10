@@ -27,7 +27,8 @@
   "ui": {
     "detail_height": 300.0,
     "req_res_ratio": 0.5,
-    "text_wrap": true
+    "text_wrap": true,
+    "close_to_tray": false
   },
   "rules": [
     {

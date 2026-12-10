@@ -9,6 +9,7 @@ mod proxy;
 mod selftest;
 mod sysinfo;
 mod theme;
+mod tray;
 mod ui;
 mod util;
 

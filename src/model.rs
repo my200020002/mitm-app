@@ -241,6 +241,9 @@ pub struct UiConfig {
     /// 长文本按窗口换行（true）或横向滚动（false）
     #[serde(default = "default_text_wrap")]
     pub text_wrap: bool,
+    /// 点 X 关闭时最小化到系统托盘（false 则直接退出程序）
+    #[serde(default = "default_close_to_tray")]
+    pub close_to_tray: bool,
 }
 
 /// 窗口状态持久化：位置、大小、最大化。存到独立的 window-state.json。
@@ -293,12 +296,17 @@ fn default_text_wrap() -> bool {
     true
 }
 
+fn default_close_to_tray() -> bool {
+    false
+}
+
 impl Default for UiConfig {
     fn default() -> Self {
         Self {
             detail_height: default_detail_height(),
             req_res_ratio: default_req_res_ratio(),
             text_wrap: default_text_wrap(),
+            close_to_tray: default_close_to_tray(),
         }
     }
 }
