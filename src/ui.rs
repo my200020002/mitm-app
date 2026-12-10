@@ -10,8 +10,8 @@ use std::collections::VecDeque;
 use std::sync::mpsc::Receiver;
 use std::sync::{Arc, Mutex};
 
-/// 流量表序号循环上限：0..=127（int8 最大值）。
-const FLOW_SEQ_MAX: u16 = 128;
+/// 流量表序号循环上限：0..=i32::MAX（到 int32 最大值才重置）。
+const FLOW_SEQ_MAX: i32 = i32::MAX;
 
 /// 详情面板高度范围与收起时的窄带高度。
 const DETAIL_MIN_HEIGHT: f32 = 140.0;
@@ -244,8 +244,8 @@ pub struct MitmApp {
     flows: VecDeque<FlowRow>,
     /// 流量页快速过滤框
     search: String,
-    /// 引擎事件分配的循环序号（0..127）
-    seq_counter: u16,
+    /// 引擎事件分配的循环序号（0..i32::MAX）
+    seq_counter: i32,
     /// 流量表当前选中的表内行号
     selected_row: Option<usize>,
     /// 选中的流量 id（跨排序/过滤保持稳定）
@@ -364,7 +364,12 @@ impl MitmApp {
             match evt {
                 EngineEvent::Flow(mut row) => {
                     row.seq = self.seq_counter;
-                    self.seq_counter = (self.seq_counter + 1) % FLOW_SEQ_MAX;
+                    // 递增到 i32::MAX 后回绕到 0；正常抓包几乎不会触发重置。
+                    self.seq_counter = if self.seq_counter >= FLOW_SEQ_MAX {
+                        0
+                    } else {
+                        self.seq_counter + 1
+                    };
                     self.flows.push_back(row);
                     let max = self.cfg.cleanup.ui_max_rows.max(1);
                     while self.flows.len() > max {
@@ -841,9 +846,10 @@ impl MitmApp {
         let panel_bg = t.surface;
         // Req/Res 宽度分割比，避免长文本把另一侧挤没
         let ratio = req_res_ratio.clamp(0.05, 0.95);
-        // 预留 4% 宽度给两栏之间 10px 的 gap，避免 Percent 相加越界
-        let req_w = Sizing::Percent((ratio * 0.96).max(0.01));
-        let res_w = Sizing::Percent(((1.0 - ratio) * 0.96).max(0.01));
+        // 用 Grow 按权重分配剩余空间：CPUI 会先扣掉两栏之间的 gap 再按权重分，
+        // 两栏相加正好占满整行，不会在右侧留下空白。
+        let req_w = Sizing::Grow(ratio);
+        let res_w = Sizing::Grow(1.0 - ratio);
         let status_ok = (200..300).contains(&r.status);
 
         ui.row().w_fill().h(Sizing::Grow(1.0)).gap(10).py(2).children(|ui| {

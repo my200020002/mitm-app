@@ -299,9 +299,9 @@ impl Default for AppConfig {
 pub struct FlowRow {
     /// 引擎内部的唯一 id
     pub id: u64,
-    /// 界面显示的顺序号，0..=127 循环
+    /// 界面显示的顺序号，0..=i32::MAX 循环
     #[serde(default)]
-    pub seq: u16,
+    pub seq: i32,
     pub time: String,
     pub method: String,
     pub host: String,
