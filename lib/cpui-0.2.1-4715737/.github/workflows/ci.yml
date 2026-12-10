@@ -1,0 +1,174 @@
+# Build checks for pull requests into `dev` and pushes to `dev`: formatting, Clippy and the tests
+# on macOS, Linux and Windows, the iOS, Android and browser targets, the oldest supported Rust,
+# and what a release publishes.
+#
+# Pull requests into `main` come only from `dev` (see commits.yml) and are not built again: the push
+# to `dev` already checked the same commit.
+#
+# "CI" collects the results. It is the check to require in the branch rules.
+#
+# macOS jobs run on GitHub's runner. A maintainer can move the macOS jobs of a pull request to an
+# Avrea runner by adding the label "ci: macOS runner", for when GitHub's macOS runners are backed
+# up; adding or removing a label starts the checks again, so the change takes effect at once. Linux
+# and Windows jobs always run on GitHub's runners. The runner is named here rather than in a
+# repository variable: pull requests from forks receive no variables.
+#
+# Other labels also start a run, since a trigger cannot filter by label name. Such a run takes its
+# own concurrency group, so it does not cancel the checks in progress, and all its jobs are skipped.
+# A skipped job reports success under its name, so "CI" takes another name in that run and the
+# result of the last real run stays in place.
+
+name: CI
+
+on:
+  pull_request:
+    branches: [dev]
+    types: [opened, synchronize, reopened, labeled, unlabeled]
+  push:
+    branches: [dev]
+  workflow_dispatch:
+
+# A run for another label is alone in its group; see the top of this file.
+concurrency:
+  group: >-
+    ci-${{ github.ref }}${{ (github.event.action == 'labeled' || github.event.action == 'unlabeled')
+    && github.event.label.name != 'ci: macOS runner' && format('-{0}', github.run_id) || '' }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  RUSTFLAGS: -D warnings
+
+jobs:
+  runner:
+    name: Runner
+    # Skips the run for other labels; the jobs that need this one are skipped with it.
+    if: >-
+      (github.event.action != 'labeled' && github.event.action != 'unlabeled')
+      || github.event.label.name == 'ci: macOS runner'
+    runs-on: ubuntu-latest
+    outputs:
+      macos: ${{ steps.pick.outputs.macos }}
+    steps:
+      # The runner for the macOS jobs; see the top of this file.
+      - name: Pick the macOS runner
+        id: pick
+        env:
+          LABELED: >-
+            ${{ contains(github.event.pull_request.labels.*.name, 'ci: macOS runner') }}
+        run: |
+          if [ "$LABELED" = true ]; then
+            runner=avrea-macos-26-8-vcpu
+          else
+            runner=macos-latest
+          fi
+          echo "macos=$runner" >> "$GITHUB_OUTPUT"
+          echo "macOS jobs run on $runner"
+
+  fmt:
+    needs: runner
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt
+      - run: cargo fmt --all --check
+
+  test:
+    name: test (${{ matrix.name }})
+    needs: runner
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Linux
+            os: ubuntu-latest
+          - name: macOS
+            os: ${{ needs.runner.outputs.macos }}
+          - name: Windows
+            os: windows-latest
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: Install fonts and a session bus
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y fonts-dejavu-core fonts-noto-cjk fonts-noto-color-emoji dbus python3-dbus python3-gi
+      - run: cargo clippy --workspace --all-targets --all-features
+      - run: cargo test --workspace --all-features
+      - name: Test the desktop portal
+        if: runner.os == 'Linux'
+        run: scripts/portal-test.sh --all-features
+
+  # Targets that are checked, not run: iOS, Android and the browser.
+  targets:
+    needs: runner
+    runs-on: ${{ needs.runner.outputs.macos }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+          targets: aarch64-apple-ios-sim, aarch64-linux-android, wasm32-unknown-unknown
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo clippy -p cpui --all-targets --target aarch64-apple-ios-sim
+      - run: cargo clippy -p cpui-notify --lib --target aarch64-apple-ios-sim
+      - run: cargo clippy -p cpui --lib --target aarch64-linux-android
+      - run: cargo clippy -p cpui-notify --lib --target aarch64-linux-android
+      - run: cargo clippy -p cpui-site-live --target wasm32-unknown-unknown
+
+  # The oldest supported Rust, `rust-version` in Cargo.toml.
+  msrv:
+    needs: runner
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@1.89
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo check -p cpui-icons -p cpui-render -p cpui -p cpui-notify --all-features
+
+  # What a release publishes: API documentation without broken links, packages that build
+  # from their own contents, and the icon set without `std`.
+  release:
+    needs: runner
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      RUSTDOCFLAGS: -D warnings
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo doc --no-deps --all-features -p cpui-icons -p cpui-render -p cpui -p cpui-notify
+      - run: cargo build -p cpui-icons --no-default-features
+      - run: cargo package -p cpui-icons -p cpui-render -p cpui -p cpui-notify
+
+  ci:
+    name: >-
+      ${{ (github.event.action == 'labeled' || github.event.action == 'unlabeled')
+      && github.event.label.name != 'ci: macOS runner' && 'CI (label change)' || 'CI' }}
+    if: >-
+      always()
+      && ((github.event.action != 'labeled' && github.event.action != 'unlabeled')
+          || github.event.label.name == 'ci: macOS runner')
+    needs: [runner, fmt, test, targets, msrv, release]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Every job passed
+        env:
+          RESULTS: ${{ join(needs.*.result, ' ') }}
+        run: |
+          for result in $RESULTS; do
+            [ "$result" = success ] || { echo "::error::A job finished with: $result"; exit 1; }
+          done

@@ -1,0 +1,13 @@
+/target
+.DS_Store
+*.swp
+*.swo
+*.swx
+
+# CA certificate files (generated at runtime)
+*.cer
+*.key
+proxelar-ca.pem
+.local
+.todo
+docs/book

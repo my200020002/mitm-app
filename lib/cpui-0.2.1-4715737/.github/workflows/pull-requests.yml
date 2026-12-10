@@ -1,0 +1,113 @@
+# Pull request upkeep that never builds a pull request:
+#
+# - "CLA signatures": every commit author has signed .github/CLA.md; the result is the commit status
+#   "CLA", which the branch rules require. Scheduled runs check open pull requests that have none.
+# - "Drafts": an outside pull request into `dev` stays a draft until it links an issue and passes
+#   the CLA. Drafts are not closed.
+#
+# pull_request_target runs this workflow from the default branch with write access, and without the
+# approval that builds of outside pull requests wait for. So no job checks out or runs code from a
+# pull request: the scripts come from .github/scripts at the commit this file was read from. The
+# Actions policy of the repository allows its events for this file alone.
+#
+# The checks the branch rules require stay in commits.yml and ci.yml: scheduled and comment runs
+# report on the head of `dev`, where a skipped job of the same name would count as passed for a
+# pull request from `dev` into `main`.
+
+name: Pull requests
+
+on:
+  pull_request_target:
+    types: [opened, edited, reopened, ready_for_review, synchronize]
+  # A CLA signature or `recheck` comment.
+  issue_comment:
+    types: [created]
+  # An issue linked under Development raises no event, and the CLA has 30 minutes.
+  schedule:
+    - cron: "*/10 * * * *"
+  workflow_dispatch:
+
+permissions: {}
+
+jobs:
+  # The job is not named "CLA": that is the commit status the script sets, which the branch rules
+  # require, and a passing job of the same name would satisfy them for an unsigned pull request.
+  cla:
+    name: CLA signatures
+    # Forks copy this workflow but not the signatures, so it runs only in this repository.
+    if: >-
+      github.repository == 'DEEIX-AI/cpui'
+      && (github.event_name == 'schedule'
+          || github.event_name == 'workflow_dispatch'
+          || (github.event_name == 'pull_request_target'
+              && contains(fromJSON('["opened", "reopened", "synchronize"]'), github.event.action))
+          || (github.event_name == 'issue_comment'
+              && github.event.issue.pull_request
+              && github.event.comment.user.type != 'Bot'
+              && (github.event.comment.body == 'recheck'
+                  || contains(github.event.comment.body,
+                              'I have read the CLA Document and I hereby sign the CLA'))))
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+      pull-requests: write
+      statuses: write
+    # One run per pull request at a time, so an older run cannot overwrite the status of a newer
+    # one. GitHub keeps only the newest waiting run of a group; every run records all signing
+    # comments, so a signature whose run was dropped is recorded by the next. Runs of different
+    # pull requests write the signatures file concurrently; the script retries on a conflict.
+    concurrency:
+      group: cla-${{ github.event.pull_request.number || github.event.issue.number }}
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.workflow_sha }}
+          sparse-checkout: .github/scripts
+          persist-credentials: false
+      - uses: actions/github-script@v9
+        with:
+          script: await require("./.github/scripts/cla.js")({ github, context, core });
+
+  # Runs after the cla job so that it sees the new "CLA" status, and also when that job is skipped:
+  # on a schedule, by hand, and for every event of a pull request into `dev`.
+  drafts:
+    name: Drafts
+    needs: cla
+    if: >-
+      always()
+      && github.repository == 'DEEIX-AI/cpui'
+      && (github.event_name == 'schedule'
+          || github.event_name == 'workflow_dispatch'
+          || (github.event_name == 'pull_request_target'
+              && github.event.pull_request.base.ref == 'dev')
+          || needs.cla.result != 'skipped')
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      issues: write
+      pull-requests: write
+      statuses: read
+    # Every run looks at all open pull requests, so one waiting run is enough.
+    concurrency:
+      group: drafts
+      cancel-in-progress: false
+    # Only a classic personal access token can change whether a pull request is a draft; the
+    # workflow token, GitHub App tokens and fine-grained tokens are refused. That is the secret
+    # DRAFTS_TOKEN: a classic token with only the public_repo scope. Comments are still posted with
+    # the workflow token. The secret belongs to the drafts environment, which only `dev` may use,
+    # so a workflow changed on another branch cannot read it.
+    environment:
+      name: drafts
+      deployment: false
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.workflow_sha }}
+          sparse-checkout: .github/scripts
+          persist-credentials: false
+      - uses: actions/github-script@v9
+        env:
+          DRAFTS_TOKEN: ${{ secrets.DRAFTS_TOKEN }}
+        with:
+          script: await require("./.github/scripts/drafts.js")({ github, context, core });

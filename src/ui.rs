@@ -1,0 +1,1539 @@
+//! CPUI 三页签界面：流量 / 规则 / 日志。
+
+use crate::config;
+use crate::model::{AppConfig, AppState, BinaryConfig, BodyLimits, FlowRow, OnExists, Rule};
+use crate::proxy::{EngineEvent, EngineHandle};
+use crate::util;
+use cpui::{Align, App, Color, Scrollbar, Sizing, Sort, TableColumn, Ui};
+use std::cmp::Ordering;
+use std::collections::VecDeque;
+use std::sync::mpsc::Receiver;
+use std::sync::{Arc, Mutex};
+
+/// 流量表序号循环上限：0..=127（int8 最大值）。
+const FLOW_SEQ_MAX: u16 = 128;
+
+/// 详情面板高度范围与收起时的窄带高度。
+const DETAIL_MIN_HEIGHT: f32 = 140.0;
+const DETAIL_MAX_HEIGHT: f32 = 1600.0;
+const DETAIL_COLLAPSED_HEIGHT: f32 = 32.0;
+const DETAIL_COLLAPSED_MIN: f32 = 28.0;
+
+/// 查询着色预设色。
+const FIND_COLOR_PRESETS: [Color; 5] = [
+    Color::hex(0xffd54f), // 黄
+    Color::hex(0xef5350), // 红
+    Color::hex(0x66bb6a), // 绿
+    Color::hex(0x42a5f5), // 蓝
+    Color::hex(0xab47bc), // 紫
+];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Tab {
+    Traffic,
+    Rules,
+    Log,
+}
+
+impl Tab {
+    fn label(self) -> &'static str {
+        match self {
+            Tab::Traffic => "流量",
+            Tab::Rules => "规则",
+            Tab::Log => "日志",
+        }
+    }
+}
+
+/// 编辑中的规则副本（避免直接改 config，保存时才提交）。
+#[derive(Clone)]
+struct RuleDraft {
+    rule: Rule,
+    host_text: String,
+    prefix_text: String,
+    suffix_text: String,
+    contains_text: String,
+    min_bytes_text: String,
+}
+
+impl RuleDraft {
+    fn from(rule: &Rule) -> Self {
+        Self {
+            rule: rule.clone(),
+            host_text: rule.matched.host.values.join(", "),
+            prefix_text: rule.matched.url_prefix.values.join(", "),
+            suffix_text: rule.matched.url_suffix.values.join(", "),
+            contains_text: rule.matched.url_contains.values.join(", "),
+            min_bytes_text: rule.save.min_bytes.to_string(),
+        }
+    }
+    fn commit_text(&mut self) {
+        self.rule.matched.host.values = split_values(&self.host_text);
+        self.rule.matched.url_prefix.values = split_values(&self.prefix_text);
+        self.rule.matched.url_suffix.values = split_values(&self.suffix_text);
+        self.rule.matched.url_contains.values = split_values(&self.contains_text);
+        self.rule.save.min_bytes = self.min_bytes_text.trim().parse().unwrap_or(0);
+    }
+}
+
+fn split_values(text: &str) -> Vec<String> {
+    text.split([',', ';'])
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+        .collect()
+}
+
+/// 把响应字节解码成可显示的位图：PNG 内置，JPEG/WebP 由 cpui feature 提供。
+fn decode_image(bytes: &[u8]) -> Option<cpui::Bitmap> {
+    if bytes.is_empty() {
+        return None;
+    }
+    if let Ok(bmp) = cpui::Bitmap::from_png(bytes) {
+        return Some(bmp);
+    }
+    if let Ok(bmp) = cpui::Bitmap::from_jpeg(bytes) {
+        return Some(bmp);
+    }
+    cpui::Bitmap::from_webp(bytes).ok()
+}
+
+/// Fiddler 风格查询条件。
+#[derive(Debug, Clone)]
+struct FindFilter {
+    keyword: String,
+    header: bool,
+    req: bool,
+    res: bool,
+    exclude_binary: bool,
+    only_matches: bool,
+    /// 是否给命中行着色（可用「清除着色」单独关掉，不影响过滤条件）
+    highlight: bool,
+    /// 命中行背景色，可由拾色器自定义
+    color: Color,
+    /// 二进制判定的三个特征（可编辑文本，逗号/分号分隔）
+    binary_major: String,
+    binary_contains: String,
+    binary_ext: String,
+}
+
+impl FindFilter {
+    /// 把三个文本字段组成可保存 / 可下发的配置。
+    fn binary_config(&self) -> BinaryConfig {
+        BinaryConfig {
+            mime_major: self.binary_major.clone(),
+            mime_contains: self.binary_contains.clone(),
+            extensions: self.binary_ext.clone(),
+        }
+    }
+    /// 用当前三个特征覆盖文本字段（「默认」按钮）。
+    fn set_binary_config(&mut self, b: &BinaryConfig) {
+        self.binary_major = b.mime_major.clone();
+        self.binary_contains = b.mime_contains.clone();
+        self.binary_ext = b.extensions.clone();
+    }
+}
+
+impl Default for FindFilter {
+    fn default() -> Self {
+        Self {
+            keyword: String::new(),
+            header: false,
+            req: false,
+            res: false,
+            exclude_binary: false,
+            only_matches: false,
+            highlight: true,
+            color: Color::hex(0xffd54f), // 柔和黄色
+            binary_major: BinaryConfig::default().mime_major,
+            binary_contains: BinaryConfig::default().mime_contains,
+            binary_ext: BinaryConfig::default().extensions,
+        }
+    }
+}
+
+impl FindFilter {
+    fn keyword_hit(&self, row: &FlowRow, needle: &str) -> bool {
+        let mut scoped = false;
+        if self.header {
+            scoped = true;
+            if row.req_headers.to_lowercase().contains(needle)
+                || row.res_headers.to_lowercase().contains(needle)
+            {
+                return true;
+            }
+        }
+        if self.req {
+            scoped = true;
+            if row.req_headers.to_lowercase().contains(needle)
+                || row.req_body.to_lowercase().contains(needle)
+                || row.host.to_lowercase().contains(needle)
+                || row.path.to_lowercase().contains(needle)
+            {
+                return true;
+            }
+        }
+        if self.res {
+            scoped = true;
+            if row.res_headers.to_lowercase().contains(needle)
+                || row.res_body.to_lowercase().contains(needle)
+                || row.mime.to_lowercase().contains(needle)
+            {
+                return true;
+            }
+        }
+        if !scoped {
+            return row.host.to_lowercase().contains(needle)
+                || row.path.to_lowercase().contains(needle)
+                || row.method.to_lowercase().contains(needle)
+                || row.rule.to_lowercase().contains(needle);
+        }
+        false
+    }
+
+    /// 是否满足「仅显示命中」的过滤条件。
+    fn passes(&self, row: &FlowRow) -> bool {
+        // 完全按界面里当前的三项特征判定，改完立即生效（不依赖后端打的 row.binary 标记）
+        if self.exclude_binary && self.binary_config().is_binary(&row.mime, &row.path) {
+            return false;
+        }
+        if !self.only_matches {
+            return true;
+        }
+        let needle = self.keyword.trim().to_lowercase();
+        if needle.is_empty() {
+            return true;
+        }
+        self.keyword_hit(row, &needle)
+    }
+
+    /// 是否给这一行着色（不隐藏行）。
+    fn highlighted(&self, row: &FlowRow) -> bool {
+        if !self.highlight {
+            return false;
+        }
+        let needle = self.keyword.trim().to_lowercase();
+        if needle.is_empty() {
+            return false;
+        }
+        self.keyword_hit(row, &needle)
+    }
+}
+
+/// 规则表格里的只读快照。
+struct RuleView {
+    enabled: bool,
+    name: String,
+    hits: u64,
+    summary: String,
+    dir: String,
+}
+
+pub struct MittApp {
+    cfg: AppConfig,
+    drafts: Vec<RuleDraft>,
+    state: Arc<Mutex<AppState>>,
+    evt_rx: Receiver<EngineEvent>,
+    engine: Option<EngineHandle>,
+    engine_thread: Option<std::thread::JoinHandle<()>>,
+
+    tab: Tab,
+    status: String,
+    running: bool,
+
+    /// 流量表（界面缓存，最多 cfg.cleanup.ui_max_rows 条）
+    flows: VecDeque<FlowRow>,
+    /// 流量页快速过滤框
+    search: String,
+    /// 引擎事件分配的循环序号（0..127）
+    seq_counter: u16,
+    /// 流量表当前选中的表内行号
+    selected_row: Option<usize>,
+    /// 选中的流量 id（跨排序/过滤保持稳定）
+    selected_id: Option<u64>,
+    /// 流量表排序状态
+    flow_sort: Option<Sort>,
+
+    /// Fiddler 风格查询
+    find: FindFilter,
+    find_draft: FindFilter,
+
+    /// 详情面板是否收起（点向下按钮收起，点流量行再展开）
+    detail_collapsed: bool,
+    /// Req 详情当前 tab: 0=Header 1=Body
+    req_tab: usize,
+    /// Res 详情当前 tab: 0=Header 1=Body 2=Decompressed 3=JSON
+    res_tab: usize,
+    /// 详情 body 大小限制草稿（KB）
+    body_limits_draft: BodyLimits,
+    /// 详情设置弹窗里的「下方详情面板高度」草稿（像素）
+    detail_height_draft: f32,
+    /// 下方详情面板高度（像素，鼠标拖动分隔条写回同一字段）
+    detail_height: f32,
+    /// 详情设置弹窗里高度的文本输入（避免数字输入的步进按钮误触）
+    detail_height_text: String,
+    /// Req / Res 宽度分割比草稿（Req 占比，0.05..0.95）
+    req_res_ratio_draft: f32,
+    /// 详情设置弹窗里分割比的文本输入
+    req_res_ratio_text: String,
+    /// 详情设置的输入错误提示
+    detail_settings_error: String,
+    /// Req / Res 宽度分割比（Req 占比）
+    req_res_ratio: f32,
+    /// 长文本超出时按窗口换行（true）还是走横向滚动条（false）
+    text_wrap: bool,
+    text_wrap_draft: bool,
+    /// 当前选中行的解码图片缓存（避免每帧解码）
+    image_cache_key: Option<u64>,
+    image_cache: Option<cpui::Bitmap>,
+
+    /// 规则页选中的规则下标（指向 drafts）
+    selected_rule: usize,
+    /// 规则表当前选中的表内行号
+    selected_rule_row: Option<usize>,
+    /// 规则表排序状态
+    rule_sort: Option<Sort>,
+    /// 双击后正在编辑的规则下标
+    editing_rule: Option<usize>,
+
+    /// 设置弹窗里的代理参数草稿
+    proxy_draft: crate::model::ProxyConfig,
+    cleanup_draft: crate::model::CleanupConfig,
+    /// CPUI 唤醒器：引擎每发一条事件就 wake，让 update() 去 drain。
+    ui_waker: Option<cpui::Waker>,
+    /// 设置里 CA 验证结果
+    ca_verify_result: String,
+}
+
+impl MittApp {
+    pub fn new(cfg: AppConfig, state: AppState, evt_rx: Receiver<EngineEvent>) -> Self {
+        let drafts = cfg.rules.iter().map(RuleDraft::from).collect();
+        let proxy_draft = cfg.proxy.clone();
+        let cleanup_draft = cfg.cleanup.clone();
+        let body_limits_draft = cfg.body_limits.clone();
+        let ui_cfg = cfg.ui.clone();
+        Self {
+            cfg,
+            drafts,
+            state: Arc::new(Mutex::new(state)),
+            evt_rx,
+            engine: None,
+            engine_thread: None,
+            tab: Tab::Traffic,
+            status: String::from("未启动"),
+            running: false,
+            flows: VecDeque::new(),
+            search: String::new(),
+            seq_counter: 0,
+            selected_row: None,
+            selected_id: None,
+            flow_sort: None,
+            find: FindFilter::default(),
+            find_draft: FindFilter::default(),
+            detail_collapsed: false,
+            req_tab: 1,
+            res_tab: 1,
+            body_limits_draft,
+            detail_height_draft: ui_cfg.detail_height.clamp(DETAIL_MIN_HEIGHT, DETAIL_MAX_HEIGHT),
+            detail_height: ui_cfg.detail_height.clamp(DETAIL_MIN_HEIGHT, DETAIL_MAX_HEIGHT),
+            detail_height_text: format!(
+                "{:.0}",
+                ui_cfg.detail_height.clamp(DETAIL_MIN_HEIGHT, DETAIL_MAX_HEIGHT)
+            ),
+            req_res_ratio_draft: ui_cfg.req_res_ratio.clamp(0.05, 0.95),
+            req_res_ratio_text: format!("{:.2}", ui_cfg.req_res_ratio.clamp(0.05, 0.95)),
+            detail_settings_error: String::new(),
+            req_res_ratio: ui_cfg.req_res_ratio.clamp(0.05, 0.95),
+            text_wrap: ui_cfg.text_wrap,
+            text_wrap_draft: ui_cfg.text_wrap,
+            image_cache_key: None,
+            image_cache: None,
+            selected_rule: 0,
+            selected_rule_row: None,
+            rule_sort: None,
+            editing_rule: None,
+            proxy_draft,
+            cleanup_draft,
+            ui_waker: None,
+            ca_verify_result: String::new(),
+        }
+    }
+
+    /// 从后台 drain 事件到界面状态。
+    fn drain_events(&mut self) {
+        while let Ok(evt) = self.evt_rx.try_recv() {
+            match evt {
+                EngineEvent::Flow(mut row) => {
+                    row.seq = self.seq_counter;
+                    self.seq_counter = (self.seq_counter + 1) % FLOW_SEQ_MAX;
+                    self.flows.push_back(row);
+                    let max = self.cfg.cleanup.ui_max_rows.max(1);
+                    while self.flows.len() > max {
+                        self.flows.pop_front();
+                    }
+                }
+                EngineEvent::State => {}
+                EngineEvent::Cleaned(_) => {}
+                EngineEvent::Status(s) => {
+                    self.status = s;
+                }
+                EngineEvent::Stopped => {
+                    self.running = false;
+                    if let Some(t) = self.engine_thread.take() {
+                        let _ = t.join();
+                    }
+                    self.engine = None;
+                }
+            }
+        }
+    }
+
+    fn start_proxy(&mut self) {
+        if self.running {
+            return;
+        }
+        self.commit_rules();
+        let cfg = self.cfg.clone();
+        let (evt_tx, evt_rx) = std::sync::mpsc::channel::<EngineEvent>();
+        self.evt_rx = evt_rx;
+        let waker = self
+            .ui_waker
+            .clone()
+            .unwrap_or_else(|| cpui::Waker::new(|| {}));
+        let sink = crate::proxy::EventSink::new(evt_tx, waker);
+        match crate::proxy::start_engine(cfg, Arc::clone(&self.state), sink) {
+            Ok((thread, handle)) => {
+                self.engine_thread = Some(thread);
+                self.engine = Some(handle);
+                self.running = true;
+                self.status = String::from("正在启动…");
+            }
+            Err(e) => {
+                self.status = format!("启动失败: {e}");
+            }
+        }
+    }
+
+    fn stop_proxy(&mut self) {
+        if let Some(h) = &self.engine {
+            h.stop();
+        }
+        self.status = String::from("正在停止…");
+    }
+
+    fn clean_ui_data(&mut self) {
+        self.flows.clear();
+        self.selected_id = None;
+        self.selected_row = None;
+    }
+
+    fn commit_rules(&mut self) {
+        for d in &mut self.drafts {
+            d.commit_text();
+        }
+        self.cfg.rules = self.drafts.iter().map(|d| d.rule.clone()).collect();
+        if let Ok(mut s) = self.state.lock() {
+            while s.hits.len() < self.cfg.rules.len() {
+                s.hits.push(0);
+            }
+            while s.last_hits.len() < self.cfg.rules.len() {
+                s.last_hits.push(None);
+            }
+        }
+    }
+
+    fn save_all(&mut self) {
+        self.commit_rules();
+        let _ = config::save_config(&self.cfg);
+    }
+
+    // ---------- 顶部状态条 ----------
+    fn top_bar(&mut self, ui: &mut Ui<'_>) {
+        let dot = if self.running { "●" } else { "○" };
+        ui.row().w_fill().gap(10).children(|ui| {
+            ui.heading("Mitt 图片落地器");
+            let accent = ui.theme().accent;
+            let fg = ui.theme().foreground;
+            let status_color = if self.running { accent } else { fg };
+            ui.text(format_args!("{dot} {}", self.status))
+                .text_color(status_color);
+            ui.spacer();
+            if self.running {
+                if ui.button("停止").danger().clicked() {
+                    self.stop_proxy();
+                }
+            } else if ui.button("启动").primary().clicked() {
+                self.start_proxy();
+            }
+            if ui.button("设置").clicked() {
+                self.proxy_draft = self.cfg.proxy.clone();
+                self.cleanup_draft = self.cfg.cleanup.clone();
+                ui.open_dialog("settings");
+            }
+        });
+    }
+
+    // ---------- 页签 ----------
+    fn tabs(&mut self, ui: &mut Ui<'_>) {
+        ui.row().w_fill().gap(4).children(|ui| {
+            for tab in [Tab::Traffic, Tab::Rules, Tab::Log] {
+                let active = self.tab == tab;
+                let label = if active {
+                    format!("● {}", tab.label())
+                } else {
+                    format!("  {}  ", tab.label())
+                };
+                if ui.button(label).clicked() {
+                    self.tab = tab;
+                }
+            }
+        });
+    }
+
+    // ---------- 流量页 ----------
+    fn traffic_page(&mut self, ui: &mut Ui<'_>) {
+        let t = ui.theme();
+        // 工具条
+        ui.row().w_fill().gap(8).children(|ui| {
+            ui.text_input(&mut self.search).placeholder("快速过滤：host / path / saved:yes");
+            if ui.button("查询").clicked() {
+                self.find_draft = self.find.clone();
+                ui.open_dialog("find");
+            }
+            if ui.button("清除着色").small().clicked() {
+                self.find.highlight = false;
+                self.find_draft.highlight = false;
+            }
+            if ui.button("清屏").small().clicked() {
+                self.clean_ui_data();
+            }
+            ui.text(format_args!(
+                "{} 条（缓存上限 {}）",
+                self.flows.len(),
+                self.cfg.cleanup.ui_max_rows
+            ))
+            .muted();
+        });
+
+        // 快速过滤 + 查询过滤
+        let quick = self.search.trim().to_lowercase();
+        let saved_only = quick == "saved:yes";
+        let find = self.find.clone();
+        let mut rows: Vec<FlowRow> = self
+            .flows
+            .iter()
+            .filter(|r| {
+                if saved_only && !r.saved {
+                    return false;
+                }
+                if !saved_only && !quick.is_empty() {
+                    let hit = r.host.to_lowercase().contains(&quick)
+                        || r.path.to_lowercase().contains(&quick)
+                        || r.method.to_lowercase().contains(&quick);
+                    if !hit {
+                        return false;
+                    }
+                }
+                find.passes(r)
+            })
+            .cloned()
+            .collect();
+
+        if let Some(sort) = self.flow_sort {
+            rows.sort_by(|a, b| {
+                let ord = match sort.column {
+                    0 => a.seq.cmp(&b.seq),
+                    1 => a.time.cmp(&b.time),
+                    2 => a.method.cmp(&b.method),
+                    3 => a.host.cmp(&b.host),
+                    4 => a.path.cmp(&b.path),
+                    5 => a.status.cmp(&b.status),
+                    6 => a.mime.cmp(&b.mime),
+                    7 => a.size.cmp(&b.size),
+                    8 => a.rule.cmp(&b.rule),
+                    9 => a.saved.cmp(&b.saved),
+                    _ => Ordering::Equal,
+                };
+                sort.order(ord)
+            });
+        }
+
+        // 把稳定的 id 选择映射回当前表内行号
+        self.selected_row = self
+            .selected_id
+            .and_then(|id| rows.iter().position(|r| r.id == id));
+
+        let columns = [
+            TableColumn::new("#").w(46).sortable(),
+            TableColumn::new("时间").w(165).sortable(),
+            TableColumn::new("方法").w(56).sortable(),
+            TableColumn::new("Host").w(180).sortable(),
+            TableColumn::new("路径").w_fill().sortable(),
+            TableColumn::new("状态").w(52).sortable(),
+            TableColumn::new("类型").w(110).sortable(),
+            TableColumn::new("大小").w(76).align(Align::End).sortable(),
+            TableColumn::new("规则").w(110).sortable(),
+            TableColumn::new("存").w(30).sortable(),
+        ];
+
+        let selected_row_now = self.selected_row;
+        let mut table_hit: Option<usize> = None;
+        let mut activated_row: Option<usize> = None;
+        let mut open_detail_settings = false;
+        let mut toggle_clicked = false;
+
+        // 收起时只给标题栏留一条窄带；展开时才用保存的 detail_height。
+        // 这样按钮的效果立即可见，也不会把保存的高度覆盖成收起后的窄带高度。
+        let collapsed_before = self.detail_collapsed;
+        let mut pane_height = if collapsed_before {
+            DETAIL_COLLAPSED_HEIGHT
+        } else {
+            self.detail_height
+        };
+        let pane_min = if collapsed_before {
+            DETAIL_COLLAPSED_MIN
+        } else {
+            DETAIL_MIN_HEIGHT
+        };
+
+        // 可拖动分隔条：上=流量表，下=详情面板。size_second 让像素值就是「下方面板高度」，
+        // 鼠标拖动写回 pane_height；展开状态下同步回 detail_height。
+        ui.resizable(&mut pane_height)
+            .vertical()
+            .size_second()
+            .min(pane_min)
+            .min_rest(120.0)
+            .first(|ui| {
+                let table = ui
+                    .table(&columns, rows.len())
+                    .row_height(24)
+                    .h_fill()
+                    .selected(&mut self.selected_row)
+                    .sort(&mut self.flow_sort)
+                    .show(|row, i| {
+                        let r = &rows[i];
+                        let bg = if find.highlighted(r) {
+                            t.background.mix(find.color, 0.35)
+                        } else if Some(i) == selected_row_now {
+                            t.background.mix(t.accent, 0.12)
+                        } else {
+                            t.background
+                        };
+                        row.cell(|ui| {
+                            ui.row().w_fill().bg(bg).children(|ui| {
+                                ui.text(r.seq).tabular_nums(true);
+                            });
+                        });
+                        row.text(&r.time).muted().text_sm();
+                        row.text(&r.method).font_semibold();
+                        row.text(&r.host);
+                        row.text(&r.path).truncate();
+                        let status_color = if (200..300).contains(&r.status) {
+                            t.accent
+                        } else {
+                            t.foreground
+                        };
+                        row.text(r.status).text_color(status_color);
+                        row.text(&r.mime).muted().text_sm();
+                        row.text(util::format_size(r.size)).muted().text_sm();
+                        row.text(&r.rule).muted().text_sm();
+                        row.cell(|ui| {
+                            if r.saved {
+                                ui.text("✓").text_color(t.accent);
+                            } else {
+                                ui.text("·").muted();
+                            }
+                        });
+                    });
+                activated_row = table.activated();
+                if let Some(i) = activated_row.or_else(|| {
+                    if table.changed() { self.selected_row } else { None }
+                }) {
+                    table_hit = Some(i);
+                }
+            })
+            .second(|ui| {
+                let collapsed = self.detail_collapsed;
+                ui.column()
+                    .w_fill()
+                    .h_fill()
+                    .gap(if collapsed { 0 } else { 4 })
+                    .children(|ui| {
+                        // 收起时上下各放一个 spacer，把标题栏竖着居中，避免留白。
+                        if collapsed {
+                            ui.spacer();
+                        }
+                        // 详情区标题栏：设置 / 收起 都靠右
+                        ui.row().w_fill().gap(8).py(2).children(|ui| {
+                            ui.text(if collapsed { "详情（已收起）" } else { "详情" })
+                                .font_semibold().text_sm();
+                            ui.spacer();
+                            if ui.button("详情设置").small().clicked() {
+                                open_detail_settings = true;
+                            }
+                            // 收起/展开必须是可切换的按钮，否则收起后无法再次展开
+                            if collapsed {
+                                if ui.button("▴ 展开").small().clicked() {
+                                    self.detail_collapsed = false;
+                                    toggle_clicked = true;
+                                }
+                            } else if ui.button("▾ 收起").small().clicked() {
+                                self.detail_collapsed = true;
+                                toggle_clicked = true;
+                            }
+                        });
+                        if collapsed {
+                            ui.spacer();
+                        } else if let Some(id) = self.selected_id {
+                            if let Some(r) = self.flows.iter().find(|r| r.id == id).cloned() {
+                                Self::flow_detail_panel(
+                                    ui, &r, &mut self.req_tab, &mut self.res_tab,
+                                    self.image_cache.as_ref(), self.req_res_ratio, self.text_wrap,
+                                );
+                            } else {
+                                ui.text("点击上方流量行查看详情").muted().text_sm();
+                            }
+                        } else {
+                            ui.text("点击上方流量行查看详情").muted().text_sm();
+                        }
+                    });
+            });
+
+        // 展开状态下把拖动后的高度写回；收起/展开切换的那一帧不写，避免覆盖保存高度。
+        if !collapsed_before {
+            self.detail_height = pane_height;
+            self.cfg.ui.detail_height = pane_height;
+        }
+
+        if let Some(i) = table_hit {
+            if !toggle_clicked {
+                let new_id = rows.get(i).map(|r| r.id);
+                // 只有换了行或双击才自动展开；点「收起」后再点同一行不该立刻弹回来。
+                if activated_row.is_some() || new_id != self.selected_id {
+                    self.detail_collapsed = false;
+                }
+                self.selected_id = new_id;
+            }
+        }
+        // 选中行变化时解码一次图片，缓存避免每帧重解码
+        let current_key = self.selected_id;
+        if self.image_cache_key != current_key {
+            self.image_cache_key = current_key;
+            self.image_cache = current_key
+                .and_then(|id| self.flows.iter().find(|r| r.id == id))
+                .and_then(|r| decode_image(&r.image_bytes));
+        }
+        if open_detail_settings {
+            self.body_limits_draft = self.cfg.body_limits.clone();
+            self.detail_height_draft = self.detail_height;
+            self.req_res_ratio_draft = self.req_res_ratio;
+            self.text_wrap_draft = self.text_wrap;
+            self.detail_height_text = format!("{:.0}", self.detail_height);
+            self.req_res_ratio_text = format!("{:.2}", self.req_res_ratio);
+            self.detail_settings_error.clear();
+            ui.open_dialog("detail_settings");
+        }
+
+        self.find_dialog(ui);
+    }
+
+    /// 正文为空与二进制用不同文案区分。
+    fn body_or_placeholder(text: &str, binary: bool, empty_label: &str) -> String {
+        if binary {
+            String::from("<二进制流，未抓取文本>")
+        } else if text.is_empty() {
+            String::from(empty_label)
+        } else {
+            text.to_owned()
+        }
+    }
+
+    /// 详情文本：按窗口换行，或固定宽度走横向滚动条。两者都可选中复制。
+    fn detail_text(ui: &mut Ui<'_>, text: &str, wrap: bool) {
+        if wrap {
+            ui.text(text).mono().text_sm().selectable();
+        } else {
+            // text 控件按容器宽度换行；给一个足够宽的内容列即可产生横向滚动条。
+            let longest = text.lines().map(|l| l.chars().count()).max().unwrap_or(0);
+            let width = (longest as f32 * 8.5 + 24.0).clamp(200.0, 30000.0);
+            ui.column().w(width).children(|ui| {
+                ui.text(text).mono().text_sm().selectable();
+            });
+        }
+    }
+
+    fn flow_detail_panel(
+        ui: &mut Ui<'_>,
+        r: &FlowRow,
+        req_tab: &mut usize,
+        res_tab: &mut usize,
+        image: Option<&cpui::Bitmap>,
+        req_res_ratio: f32,
+        wrap: bool,
+    ) {
+        let req_tabs = [(0usize, "Header"), (1, "Body")];
+        let res_tabs = [
+            (0usize, "Header"),
+            (1, "Body"),
+            (2, "Decompress body"),
+            (3, "JSON"),
+            (4, "ImageView"),
+        ];
+        let panel_bg = ui.theme().surface;
+        // Req/Res 宽度分割比，避免长文本把另一侧挤没
+        let ratio = req_res_ratio.clamp(0.05, 0.95);
+        // 预留 4% 宽度给两栏之间 10px 的 gap，避免 Percent 相加越界
+        let req_w = Sizing::Percent((ratio * 0.96).max(0.01));
+        let res_w = Sizing::Percent(((1.0 - ratio) * 0.96).max(0.01));
+
+        ui.row().w_fill().h(Sizing::Grow(1.0)).gap(10).py(2).children(|ui| {
+            // ---- Request 卡片 ----
+            ui.column().w(req_w).h_fill().gap(4).px(10).py(6).bg(panel_bg)
+                .bordered().rounded_md().children(|ui| {
+                ui.text(format_args!(
+                    "Request  #{} {} {}",
+                    r.seq, r.method, r.path
+                ))
+                .font_semibold().text_sm();
+                ui.tabs(req_tab, &req_tabs).line();
+                ui.scroll().both_axes().w_fill().h(Sizing::Grow(1.0)).bg(panel_bg).scrollbar(Scrollbar::Auto).children(|ui| {
+                    let text = if *req_tab == 0 {
+                        r.req_headers.clone()
+                    } else {
+                        Self::body_or_placeholder(&r.req_body, r.binary, "<请求体为空>")
+                    };
+                    Self::detail_text(ui, &text, wrap);
+                });
+            });
+            // ---- Response 卡片 ----
+            ui.column().w(res_w).h_fill().gap(4).px(10).py(6).bg(panel_bg)
+                .bordered().rounded_md().children(|ui| {
+                let enc = if r.content_encoding.is_empty() {
+                    String::new()
+                } else {
+                    format!(" · {}", r.content_encoding)
+                };
+                ui.text(format_args!(
+                    "Response  {} · {} · {}{}",
+                    r.status, r.mime, util::format_size(r.size), enc
+                ))
+                .font_semibold().text_sm();
+                ui.tabs(res_tab, &res_tabs).line();
+                ui.scroll().both_axes().w_fill().h(Sizing::Grow(1.0)).bg(panel_bg).scrollbar(Scrollbar::Auto).children(|ui| {
+                    match *res_tab {
+                        0 => Self::detail_text(ui, &r.res_headers, wrap),
+                        1 => {
+                            let text = Self::body_or_placeholder(&r.res_body, r.binary, "<响应体为空>");
+                            Self::detail_text(ui, &text, wrap);
+                        }
+                        2 => {
+                            let text = if r.binary {
+                                String::from("<二进制流，未抓取文本>")
+                            } else if r.res_decompressed_body.is_empty() {
+                                String::from("<无 content-encoding，与 Body 相同>")
+                            } else {
+                                r.res_decompressed_body.clone()
+                            };
+                            Self::detail_text(ui, &text, wrap);
+                        }
+                        3 => {
+                            let text = if r.res_json.is_empty() {
+                                String::from("<非 JSON 内容>")
+                            } else {
+                                r.res_json.clone()
+                            };
+                            Self::detail_text(ui, &text, wrap);
+                        }
+                        _ => {
+                            if let Some(bitmap) = image {
+                                ui.image(bitmap).alt("响应图片预览").w(Sizing::FILL);
+                            } else if r.mime.starts_with("image/") {
+                                ui.text("<图片无法解码或超过预览上限>").muted().text_sm();
+                            } else {
+                                ui.text("<当前响应不是图片>").muted().text_sm();
+                            }
+                        }
+                    }
+                });
+            });
+        });
+    }
+
+    // ---------- 查询弹窗 ----------
+    fn find_dialog(&mut self, ui: &mut Ui<'_>) {
+        if !ui.is_dialog_open("find") {
+            return;
+        }
+        let draft = &mut self.find_draft;
+        let mut apply = false;
+        let mut clear = false;
+        let mut reset_binary = false;
+        let mut close = false;
+
+        ui.dialog("find").title("查询").children(|ui| {
+            ui.column().w_fill().gap(8).py(8).children(|ui| {
+                ui.text("关键字（命中行着色）").muted().text_sm();
+                ui.row().w_fill().gap(8).children(|ui| {
+                    ui.text_input(&mut draft.keyword).placeholder("支持 host / path / header / body");
+                });
+                ui.row().w_fill().gap(12).children(|ui| {
+                    ui.checkbox(&mut draft.highlight, "命中行着色");
+                    ui.color_picker(&mut draft.color).presets(&FIND_COLOR_PRESETS);
+                });
+                ui.text("搜索范围（多选，全不选=host/path/方法/规则）").muted().text_sm();
+                ui.row().w_fill().gap(16).children(|ui| {
+                    ui.checkbox(&mut draft.header, "Header");
+                    ui.checkbox(&mut draft.req, "Req");
+                    ui.checkbox(&mut draft.res, "Res");
+                });
+                ui.row().w_fill().gap(10).children(|ui| {
+                    ui.checkbox(&mut draft.exclude_binary, "不搜索二进制流");
+                    if ui.button("默认").small().clicked() {
+                        reset_binary = true;
+                    }
+                    ui.text("↓ 三项特征可改，逗号/分号分隔").muted().text_sm();
+                });
+                ui.row().w_fill().gap(8).children(|ui| {
+                    ui.text("MIME 前缀").w(100);
+                    ui.text_input(&mut draft.binary_major);
+                });
+                ui.row().w_fill().gap(8).children(|ui| {
+                    ui.text("MIME 包含").w(100);
+                    ui.text_input(&mut draft.binary_contains);
+                });
+                ui.row().w_fill().gap(8).children(|ui| {
+                    ui.text("扩展名").w(100);
+                    ui.text_input(&mut draft.binary_ext);
+                });
+                ui.row().w_fill().gap(16).children(|ui| {
+                    ui.checkbox(&mut draft.only_matches, "仅显示命中行");
+                });
+                ui.row().w_fill().gap(8).py(8).children(|ui| {
+                    ui.spacer();
+                    if ui.button("清除").clicked() {
+                        clear = true;
+                    }
+                    if ui.button("取消").clicked() {
+                        close = true;
+                    }
+                    if ui.button("应用").primary().clicked() {
+                        apply = true;
+                    }
+                });
+            });
+        });
+
+        if reset_binary {
+            draft.set_binary_config(&BinaryConfig::default());
+        }
+        if clear {
+            self.find = FindFilter::default();
+            self.find_draft = FindFilter::default();
+            close = true;
+        }
+        if apply {
+            self.find = self.find_draft.clone();
+            // 把三项特征写回配置并下发引擎（新抓的行也按新特征判定），下次启动仍生效
+            self.cfg.binary = self.find.binary_config();
+            let _ = config::save_config(&self.cfg);
+            if let Some(engine) = &self.engine {
+                engine.reload_binary(self.cfg.binary.clone());
+            }
+            close = true;
+        }
+        if close {
+            ui.close_dialog("find");
+        }
+    }
+
+    // ---------- 规则页 ----------
+    fn rules_page(&mut self, ui: &mut Ui<'_>) {
+        let t = ui.theme();
+        let (saved_total, last_saved) = {
+            let s = self.state.lock().unwrap();
+            (s.saved_total, s.last_saved.clone().unwrap_or_default())
+        };
+        let rule_hits: Vec<u64> = {
+            let s = self.state.lock().unwrap();
+            s.hits.clone()
+        };
+
+        ui.row().w_fill().gap(12).py(4).children(|ui| {
+            self.metric(ui, "已保存", &saved_total.to_string());
+            self.metric(ui, "规则命中", &rule_hits.iter().sum::<u64>().to_string());
+            self.metric(ui, "最后保存", &last_saved);
+        });
+
+        let mut add = false;
+        let mut delete = false;
+        ui.row().w_fill().gap(8).children(|ui| {
+            if ui.button("+ 新建规则").primary().clicked() {
+                add = true;
+            }
+            if ui.button("删除").danger().clicked() {
+                delete = true;
+            }
+            ui.text("双击行编辑规则").muted();
+        });
+
+        let rows: Vec<(usize, RuleView)> = self
+            .drafts
+            .iter()
+            .enumerate()
+            .map(|(i, d)| {
+                let m = &d.rule.matched;
+                let mut parts = Vec::new();
+                if m.host.enabled {
+                    parts.push(format!("host={}", d.host_text));
+                }
+                if m.url_prefix.enabled {
+                    parts.push(format!("pre={}", d.prefix_text));
+                }
+                if m.url_suffix.enabled {
+                    parts.push(format!("suf={}", d.suffix_text));
+                }
+                if m.url_contains.enabled {
+                    parts.push(format!("has={}", d.contains_text));
+                }
+                (
+                    i,
+                    RuleView {
+                        enabled: d.rule.enabled,
+                        name: d.rule.name.clone(),
+                        hits: rule_hits.get(i).copied().unwrap_or(0),
+                        summary: parts.join(" "),
+                        dir: d.rule.save.dir.clone(),
+                    },
+                )
+            })
+            .collect();
+
+        let mut sorted: Vec<(usize, RuleView)> = rows;
+        if let Some(sort) = self.rule_sort {
+            sorted.sort_by(|a, b| {
+                let ord = match sort.column {
+                    0 => a.0.cmp(&b.0),
+                    1 => a.1.enabled.cmp(&b.1.enabled),
+                    2 => a.1.name.cmp(&b.1.name),
+                    3 => a.1.hits.cmp(&b.1.hits),
+                    4 => a.1.summary.cmp(&b.1.summary),
+                    5 => a.1.dir.cmp(&b.1.dir),
+                    _ => Ordering::Equal,
+                };
+                sort.order(ord)
+            });
+        }
+
+        self.selected_rule_row = sorted.iter().position(|(i, _)| *i == self.selected_rule);
+
+        let mut toggle_idx: Option<usize> = None;
+        let columns = [
+            TableColumn::new("#").w(46).sortable(),
+            TableColumn::new("启用").w(56).sortable(),
+            TableColumn::new("名称").w(160).sortable(),
+            TableColumn::new("命中").w(72).align(Align::End).sortable(),
+            TableColumn::new("匹配条件").w_fill().sortable(),
+            TableColumn::new("保存目录").w(180).sortable(),
+        ];
+        let selected_rule_row_now = self.selected_rule_row;
+        let table = ui
+            .table(&columns, sorted.len())
+            .row_height(24)
+            .h(260)
+            .selected(&mut self.selected_rule_row)
+            .sort(&mut self.rule_sort)
+            .show(|row, i| {
+                let (orig, view) = &sorted[i];
+                let bg = if Some(i) == selected_rule_row_now {
+                    t.background.mix(t.accent, 0.14)
+                } else {
+                    t.background
+                };
+                row.cell(|ui| {
+                    ui.row().w_fill().bg(bg).children(|ui| {
+                        ui.text(*orig).tabular_nums(true);
+                    });
+                });
+                row.cell(|ui| {
+                    let mut on = view.enabled;
+                    if ui.checkbox(&mut on, "").clicked() {
+                        toggle_idx = Some(*orig);
+                    }
+                });
+                row.text(&view.name);
+                row.text(view.hits).muted().tabular_nums(true);
+                row.text(&view.summary).muted().text_sm().truncate();
+                row.text(&view.dir).muted().text_sm();
+            });
+
+        if let Some(i) = table.activated().or_else(|| {
+            if table.changed() {
+                self.selected_rule_row
+            } else {
+                None
+            }
+        }) {
+            if let Some((orig, _)) = sorted.get(i) {
+                self.selected_rule = *orig;
+            }
+        }
+        if table.activated().is_some() {
+            self.editing_rule = Some(self.selected_rule);
+            ui.open_dialog("rule");
+        }
+
+        if let Some(idx) = toggle_idx {
+            if let Some(d) = self.drafts.get_mut(idx) {
+                d.rule.enabled = !d.rule.enabled;
+            }
+            self.save_all();
+        }
+        if add {
+            self.drafts.push(RuleDraft::from(&Rule::default()));
+            self.selected_rule = self.drafts.len() - 1;
+            self.save_all();
+        }
+        if delete {
+            if let Some((orig, _)) = self.selected_rule_row.and_then(|i| sorted.get(i)) {
+                let idx = *orig;
+                if idx < self.drafts.len() {
+                    self.drafts.remove(idx);
+                    self.selected_rule = self.selected_rule.saturating_sub(1).min(self.drafts.len().saturating_sub(1));
+                    self.selected_rule_row = None;
+                    self.save_all();
+                }
+            }
+        }
+
+        self.rule_dialog(ui);
+    }
+
+    fn metric(&self, ui: &mut Ui<'_>, label: &str, value: &str) {
+        ui.column().gap(2).px(12).py(8).children(|ui| {
+            ui.text(label).muted().text_sm();
+            ui.text(value).font_semibold().tabular_nums(true);
+        });
+    }
+
+    // ---------- 规则编辑弹窗 ----------
+    fn rule_dialog(&mut self, ui: &mut Ui<'_>) {
+        if !ui.is_dialog_open("rule") {
+            return;
+        }
+        let Some(idx) = self.editing_rule else {
+            ui.close_dialog("rule");
+            return;
+        };
+        if idx >= self.drafts.len() {
+            ui.close_dialog("rule");
+            return;
+        }
+        let mut save = false;
+        let mut close = false;
+        {
+            let draft = &mut self.drafts[idx];
+            ui.dialog("rule").title("编辑规则").children(|ui| {
+                ui.column().w_fill().gap(6).py(8).children(|ui| {
+                    rule_fields(ui, draft);
+                    ui.row().w_fill().gap(8).py(8).children(|ui| {
+                        ui.spacer();
+                        if ui.button("取消").clicked() {
+                            close = true;
+                        }
+                        if ui.button("保存").primary().clicked() {
+                            save = true;
+                            close = true;
+                        }
+                    });
+                });
+            });
+        }
+        if let Some(d) = self.drafts.get_mut(idx) {
+            d.commit_text();
+        }
+        if save {
+            self.save_all();
+            if let Some(h) = &self.engine {
+                h.reload_rules(self.cfg.rules.clone());
+            }
+        }
+        if close {
+            ui.close_dialog("rule");
+        }
+    }
+
+    // ---------- 日志页 ----------
+    fn log_page(&mut self, ui: &mut Ui<'_>) {
+        let (recent, last_cleanup, cleanup_count) = {
+            let s = self.state.lock().unwrap();
+            (
+                s.recent.clone(),
+                s.last_cleanup.clone().unwrap_or_default(),
+                s.cleanup_count,
+            )
+        };
+        ui.row().w_fill().gap(8).py(4).children(|ui| {
+            ui.text(format_args!("最近保存 {} 条（上限 100）", recent.len())).font_semibold();
+            ui.spacer();
+            ui.text(format_args!(
+                "上次清理: {}",
+                if last_cleanup.is_empty() {
+                    "从未"
+                } else {
+                    &last_cleanup
+                }
+            ))
+            .muted();
+            ui.text(format_args!("清理次数: {cleanup_count}")).muted();
+        });
+
+        let stripe = ui.theme().background.mix(ui.theme().foreground, 0.035);
+        let count = recent.len();
+        ui.list(count).row_height(26).fill().show(|ui, i| {
+            let rec = &recent[count - 1 - i];
+            let bg = if i % 2 == 1 {
+                stripe
+            } else {
+                ui.theme().background
+            };
+            ui.row().w_fill().gap(8).px(12).bg(bg).children(|ui| {
+                ui.text(&rec.time).muted().w(160);
+                ui.text(&rec.host).w(160);
+                ui.text(&rec.rule).w(100).muted();
+                ui.text(&rec.path).w_fill().mono().text_sm().truncate();
+            });
+        });
+    }
+
+    // ---------- 设置弹窗 ----------
+    // ---------- 详情 body 大小限制弹窗 ----------
+    fn detail_settings_dialog(&mut self, ui: &mut Ui<'_>) {
+        if !ui.is_dialog_open("detail_settings") {
+            return;
+        }
+        // 高度最多不能超过当前窗口能给出的空间，否则拖动条会把它夹回去，
+        // 看起来就像「保存后又跳回原来的高度」。这里先夹一次再写配置。
+        let (_, window_h) = ui.window_size();
+        let usable_max = (window_h - 220.0).max(DETAIL_MIN_HEIGHT).min(DETAIL_MAX_HEIGHT);
+        let danger = ui.theme().danger;
+        let mut save = false;
+        let mut cancel = false;
+
+        ui.dialog("detail_settings").title("详情设置").children(|ui| {
+            ui.column().w_fill().gap(8).py(8).children(|ui| {
+                ui.text("body 摘要大小上限（KB），防止下方渲染卡住").muted().text_sm();
+                ui.row().w_fill().gap(8).children(|ui| {
+                    ui.text("Req body").w(110);
+                    ui.number_input(&mut self.body_limits_draft.req_body_kb, 1..=1_048_576);
+                    ui.text("KB").muted();
+                });
+                ui.row().w_fill().gap(8).children(|ui| {
+                    ui.text("Res body").w(110);
+                    ui.number_input(&mut self.body_limits_draft.res_body_kb, 1..=1_048_576);
+                    ui.text("KB").muted();
+                });
+                ui.row().w_fill().gap(8).children(|ui| {
+                    ui.text("详情面板高度").w(110);
+                    ui.text_input(&mut self.detail_height_text).w(100);
+                    ui.text(format_args!("px（下方面板，最大 {usable_max:.0}）")).muted();
+                });
+                ui.row().w_fill().gap(8).children(|ui| {
+                    ui.text("Req/Res 分割比").w(110);
+                    ui.text_input(&mut self.req_res_ratio_text).w(80);
+                    ui.text("Req 占宽比例").muted();
+                });
+                ui.row().w_fill().gap(8).children(|ui| {
+                    ui.text("长文本超出时").w(110);
+                    ui.radio(&mut self.text_wrap_draft, true, "按窗口换行");
+                    ui.radio(&mut self.text_wrap_draft, false, "横向滚动条");
+                });
+                if !self.detail_settings_error.is_empty() {
+                    ui.text(&self.detail_settings_error).text_color(danger).text_sm();
+                }
+                ui.text("body 上限修改对新抓取的流量生效；已缓存行仍按旧的截断内容显示。").muted().text_sm();
+                ui.row().w_fill().gap(8).py(8).children(|ui| {
+                    ui.spacer();
+                    if ui.button("取消").clicked() {
+                        cancel = true;
+                    }
+                    if ui.button("保存").primary().clicked() {
+                        save = true;
+                    }
+                });
+            });
+        });
+
+        if save {
+            // 用纯文本框的值解析，不再依赖 number_input 的步进/提交时机。
+            let parsed_height = self
+                .detail_height_text
+                .trim()
+                .parse::<f32>()
+                .ok()
+                .filter(|v| v.is_finite());
+            let parsed_ratio = self
+                .req_res_ratio_text
+                .trim()
+                .parse::<f32>()
+                .ok()
+                .filter(|v| v.is_finite());
+            match (parsed_height, parsed_ratio) {
+                (Some(h), Some(r)) => {
+                    self.detail_height_draft = h.clamp(DETAIL_MIN_HEIGHT, usable_max);
+                    self.req_res_ratio_draft = r.clamp(0.05, 0.95);
+                    self.detail_height_text = format!("{:.0}", self.detail_height_draft);
+                    self.req_res_ratio_text = format!("{:.2}", self.req_res_ratio_draft);
+                    self.detail_settings_error.clear();
+                    self.cfg.body_limits = self.body_limits_draft.clone();
+                    self.cfg.ui.detail_height = self.detail_height_draft;
+                    self.cfg.ui.req_res_ratio = self.req_res_ratio_draft;
+                    self.cfg.ui.text_wrap = self.text_wrap_draft;
+                    self.detail_height = self.detail_height_draft;
+                    self.req_res_ratio = self.req_res_ratio_draft;
+                    self.text_wrap = self.text_wrap_draft;
+                    let _ = config::save_config(&self.cfg);
+                    if let Some(h) = &self.engine {
+                        h.reload_body_limits(self.cfg.body_limits.clone());
+                    }
+                    ui.close_dialog("detail_settings");
+                }
+                _ => {
+                    self.detail_settings_error = String::from("高度和分割比必须填数字");
+                }
+            }
+        } else if cancel {
+            // 取消时把草稿恢复成已生效值，避免下次打开还留着没保存的改动。
+            self.body_limits_draft = self.cfg.body_limits.clone();
+            self.detail_height_draft = self.detail_height;
+            self.req_res_ratio_draft = self.req_res_ratio;
+            self.text_wrap_draft = self.text_wrap;
+            self.detail_height_text = format!("{:.0}", self.detail_height);
+            self.req_res_ratio_text = format!("{:.2}", self.req_res_ratio);
+            self.detail_settings_error.clear();
+            ui.close_dialog("detail_settings");
+        }
+    }
+
+    fn settings_dialog(&mut self, ui: &mut Ui<'_>) {
+        if !ui.is_dialog_open("settings") {
+            return;
+        }
+        let ca_dir_now = self.proxy_draft.ca_dir.clone();
+        let ca_result_now = self.ca_verify_result.clone();
+        let mut verify_result: Option<String> = None;
+        let proxy = &mut self.proxy_draft;
+        let cleanup = &mut self.cleanup_draft;
+        let mut save = false;
+        let mut close = false;
+
+        ui.dialog("settings").title("设置").children(|ui| {
+            ui.column().w_fill().gap(6).py(8).children(|ui| {
+                ui.text("代理").font_semibold();
+                ui.row().w_fill().gap(8).children(|ui| {
+                    ui.text("模式").w(90);
+                    let modes: Vec<(String, String)> = ["forward", "reverse", "socks5"]
+                        .iter()
+                        .map(|s| ((*s).to_owned(), (*s).to_owned()))
+                        .collect();
+                    ui.select(&mut proxy.mode, &modes);
+                });
+                ui.row().w_fill().gap(8).children(|ui| {
+                    ui.text("监听").w(90);
+                    ui.text_input(&mut proxy.addr).placeholder("127.0.0.1");
+                    ui.number_input(&mut proxy.port, 1..=65535);
+                });
+                if proxy.mode == "reverse" {
+                    ui.row().w_fill().gap(8).children(|ui| {
+                        ui.text("目标").w(90);
+                        ui.text_input(&mut proxy.target).placeholder("http://host:port");
+                    });
+                }
+                ui.row().w_fill().gap(8).children(|ui| {
+                    ui.text("CA 目录").w(90);
+                    ui.text_input(&mut proxy.ca_dir);
+                    if ui.button("验证").small().clicked() {
+                        verify_result = Some(crate::proxy::verify_ca(&ca_dir_now));
+                    }
+                });
+                ui.row().w_fill().gap(8).children(|ui| {
+                    ui.text("").w(90);
+                    let shown = verify_result.clone().unwrap_or_else(|| ca_result_now.clone());
+                    ui.text(shown).muted().text_sm();
+                });
+                ui.row().w_fill().gap(8).children(|ui| {
+                    ui.text("上游代理").w(90);
+                    ui.text_input(&mut proxy.upstream_proxy).placeholder("留空=直连");
+                });
+                ui.row().w_fill().gap(8).children(|ui| {
+                    ui.text("上游认证").w(90);
+                    ui.text_input(&mut proxy.upstream_auth).placeholder("USER:PASS");
+                });
+                ui.row().w_fill().gap(8).children(|ui| {
+                    ui.text("TLS 信任").w(90);
+                    let trusts: Vec<(String, String)> = [
+                        ("default", "default"),
+                        ("insecure", "insecure"),
+                    ]
+                    .iter()
+                    .map(|(v, l)| ((*v).to_owned(), (*l).to_owned()))
+                    .collect();
+                    ui.select(&mut proxy.upstream_trust, &trusts);
+                });
+                ui.row().w_fill().gap(8).children(|ui| {
+                    ui.text("Body 上限").w(90);
+                    ui.text_input(&mut proxy.body_capture_limit).placeholder("free 或字节数");
+                });
+
+                ui.text("清理").font_semibold();
+                ui.row().w_fill().gap(8).children(|ui| {
+                    ui.checkbox(&mut cleanup.backend_auto, "后台会话自动清理");
+                });
+                ui.row().w_fill().gap(8).children(|ui| {
+                    ui.text("后台间隔").w(110);
+                    ui.number_input(&mut cleanup.backend_interval_seconds, 1..=86400);
+                    ui.text("秒").muted();
+                });
+                ui.row().w_fill().gap(8).children(|ui| {
+                    ui.text("界面缓存").w(110);
+                    ui.number_input(&mut cleanup.ui_max_rows, 10..=100000);
+                    ui.text("条").muted();
+                });
+
+                ui.row().w_fill().gap(8).py(8).children(|ui| {
+                    ui.spacer();
+                    if ui.button("取消").clicked() {
+                        close = true;
+                    }
+                    if ui.button("保存").primary().clicked() {
+                        save = true;
+                        close = true;
+                    }
+                });
+            });
+        });
+
+        if let Some(result) = verify_result {
+            self.ca_verify_result = result;
+        }
+        if save {
+            self.cfg.proxy = self.proxy_draft.clone();
+            self.cfg.cleanup = self.cleanup_draft.clone();
+            self.save_all();
+            if let Some(h) = &self.engine {
+                h.reload_rules(self.cfg.rules.clone());
+            }
+        }
+        if close {
+            ui.close_dialog("settings");
+        }
+    }
+}
+
+/// 规则编辑表单，供规则弹窗复用。
+fn rule_fields(ui: &mut Ui<'_>, d: &mut RuleDraft) {
+    ui.row().w_fill().gap(8).children(|ui| {
+        ui.checkbox(&mut d.rule.enabled, "启用");
+        ui.text_input(&mut d.rule.name).placeholder("规则名");
+    });
+    ui.text("匹配条件（启用项之间为 AND；规则之间为 OR）")
+        .muted()
+        .text_sm();
+    ui.row().w_fill().gap(8).children(|ui| {
+        ui.checkbox(&mut d.rule.matched.host.enabled, "Host");
+        ui.text_input(&mut d.host_text).placeholder("example.com, cdn.");
+        ui.checkbox(&mut d.rule.matched.host_fuzzy, "模糊");
+    });
+    ui.row().w_fill().gap(8).children(|ui| {
+        ui.checkbox(&mut d.rule.matched.url_prefix.enabled, "URL 前缀");
+        ui.text_input(&mut d.prefix_text).placeholder("https://x.com/img/");
+    });
+    ui.row().w_fill().gap(8).children(|ui| {
+        ui.checkbox(&mut d.rule.matched.url_suffix.enabled, "URL 后缀");
+        ui.text_input(&mut d.suffix_text).placeholder(".png, .jpg, .webp");
+    });
+    ui.row().w_fill().gap(8).children(|ui| {
+        ui.checkbox(&mut d.rule.matched.url_contains.enabled, "URL 包含");
+        ui.text_input(&mut d.contains_text).placeholder("avatar, thumb");
+    });
+
+    ui.text("保存设置").muted().text_sm();
+    ui.row().w_fill().gap(8).children(|ui| {
+        ui.text("目录").w(40);
+        ui.text_input(&mut d.rule.save.dir);
+    });
+    ui.row().w_fill().gap(12).children(|ui| {
+        ui.checkbox(&mut d.rule.save.subdir_from_url_parent, "上层路径作文件夹");
+        ui.checkbox(&mut d.rule.save.subdir_from_host, "Host 作文件夹");
+    });
+    ui.row().w_fill().gap(12).children(|ui| {
+        ui.checkbox(&mut d.rule.save.original_name, "原始文件名");
+        ui.checkbox(&mut d.rule.save.sanitize_dir, "清洗文件夹名");
+        ui.checkbox(&mut d.rule.save.sanitize_file, "清洗文件名");
+    });
+    ui.row().w_fill().gap(12).children(|ui| {
+        ui.text("最小字节").w(80);
+        ui.text_input(&mut d.min_bytes_text);
+    });
+
+    let on_exists = d.rule.save.on_exists;
+    let mut next_exists = on_exists;
+    ui.row().w_fill().gap(12).children(|ui| {
+        ui.text("重名").w(40);
+        for v in OnExists::all() {
+            ui.radio(&mut next_exists, v, v.label());
+        }
+    });
+    if next_exists != on_exists {
+        d.rule.save.on_exists = next_exists;
+    }
+}
+
+impl Drop for MittApp {
+    fn drop(&mut self) {
+        // 点窗口 X 时 cpui::run 返回并 drop 这里；必须主动停引擎并 join 线程，
+        // 否则 tokio runtime 线程还活着，任务管理器里进程不会退出。
+        if let Some(h) = self.engine.take() {
+            h.stop();
+        }
+        if let Some(t) = self.engine_thread.take() {
+            let _ = t.join();
+        }
+    }
+}
+
+impl App for MittApp {
+    fn update(&mut self, app: &mut cpui::AppControl<'_>) {
+        // 保存唤醒器：引擎线程发事件时会调用它，触发本 update 去 drain 事件。
+        if self.ui_waker.is_none() {
+            self.ui_waker = Some(app.waker().clone());
+        }
+        self.drain_events();
+
+        // 我们覆盖了 App::update，就必须接回默认行为：窗口全关时退出事件循环。
+        // 否则 X 关掉窗口后，CPUI 事件循环和后台引擎线程还活着，进程不会退出。
+        if app.windows().is_empty() {
+            app.quit();
+        }
+    }
+
+    fn ui(&mut self, ui: &mut Ui<'_>) {
+        ui.column().w_fill().h_fill().gap(8).children(|ui| {
+            self.top_bar(ui);
+            self.tabs(ui);
+            match self.tab {
+                // 流量页需要占满剩余高度，分隔条下半区才有确定高度，滚动条才会出现。
+                Tab::Traffic => ui
+                    .column()
+                    .w_fill()
+                    .h(Sizing::Grow(1.0))
+                    .children(|ui| self.traffic_page(ui)),
+                Tab::Rules => self.rules_page(ui),
+                Tab::Log => self.log_page(ui),
+            }
+        });
+
+        // 定时重绘，保证状态刷新
+        ui.request_repaint_after(std::time::Duration::from_millis(500));
+        self.settings_dialog(ui);
+        self.detail_settings_dialog(ui);
+    }
+}

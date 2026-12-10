@@ -1,0 +1,36 @@
+name: Bug report
+description: Report something that does not work as documented.
+type: Bug
+body:
+  - type: textarea
+    id: what
+    attributes:
+      label: Bug description
+      placeholder: What happens, and what you expected instead.
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: Reproduction
+      placeholder: Steps, or the smallest code that shows the problem.
+  - type: input
+    id: version
+    attributes:
+      label: Version
+      placeholder: A release such as 0.1.4, or a commit.
+    validations:
+      required: true
+  - type: dropdown
+    id: platforms
+    attributes:
+      label: Platforms
+      multiple: true
+      options: [All platforms, Windows, macOS, Linux (X11), Linux (Wayland), Android, iOS, Web]
+    validations:
+      required: true
+  - type: textarea
+    id: environment
+    attributes:
+      label: Environment
+      placeholder: System version, display scale, logs or screenshots.

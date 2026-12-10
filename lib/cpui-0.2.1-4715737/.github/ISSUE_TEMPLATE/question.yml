@@ -1,0 +1,12 @@
+name: Question
+description: Ask how to do something, or why it works as it does.
+type: Task
+labels: ["question"]
+body:
+  - type: textarea
+    id: question
+    attributes:
+      label: Question
+      placeholder: What you want to know, and what you have tried or read.
+    validations:
+      required: true

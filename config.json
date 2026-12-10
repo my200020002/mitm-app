@@ -1,0 +1,55 @@
+{
+  "proxy": {
+    "mode": "forward",
+    "addr": "127.0.0.1",
+    "port": 8080,
+    "target": "",
+    "ca_dir": "state",
+    "upstream_proxy": "",
+    "upstream_auth": "",
+    "upstream_trust": "default",
+    "body_capture_limit": "2097152"
+  },
+  "cleanup": {
+    "backend_auto": true,
+    "backend_interval_seconds": 60,
+    "ui_max_rows": 500
+  },
+  "binary": {
+    "mime_major": "image/, audio/, video/, font/",
+    "mime_contains": "octet-stream, zip, pdf, exe, msdownload",
+    "extensions": "exe, dll, zip, rar, 7z, gz, tar, bin, pdf, gif, jpg, jpeg, png, webp, avif, ico, bmp, mp3, mp4, woff, woff2, ttf, eot"
+  },
+  "body_limits": {
+    "req_body_kb": 2048,
+    "res_body_kb": 2048
+  },
+  "ui": {
+    "detail_height": 300.0,
+    "req_res_ratio": 0.5,
+    "text_wrap": true
+  },
+  "rules": [
+    {
+      "name": "商品图",
+      "enabled": true,
+      "matched": {
+        "host": { "enabled": true, "values": [] },
+        "host_fuzzy": false,
+        "url_prefix": { "enabled": false, "values": [] },
+        "url_suffix": { "enabled": true, "values": [".png", ".jpg", ".jpeg", ".gif", ".webp", ".avif"] },
+        "url_contains": { "enabled": false, "values": [] }
+      },
+      "save": {
+        "dir": "saved",
+        "subdir_from_url_parent": true,
+        "subdir_from_host": false,
+        "original_name": true,
+        "sanitize_dir": true,
+        "sanitize_file": true,
+        "on_exists": "Rename",
+        "min_bytes": 1024
+      }
+    }
+  ]
+}

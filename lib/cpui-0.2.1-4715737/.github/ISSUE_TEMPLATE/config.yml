@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Security vulnerability
+    url: https://github.com/DEEIX-AI/cpui/security/advisories/new
+    about: Report it privately, not in a public issue.
+  - name: Website
+    url: https://cpui.io
+    about: Guides, components and icons, with live examples.

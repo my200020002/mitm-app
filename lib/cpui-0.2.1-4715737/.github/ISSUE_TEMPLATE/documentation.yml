@@ -1,0 +1,19 @@
+name: Documentation
+description: Report a mistake or a gap in the documentation.
+type: Task
+labels: ["documentation"]
+body:
+  - type: input
+    id: where
+    attributes:
+      label: Page or item
+      placeholder: A link, or the name of a type or method.
+    validations:
+      required: true
+  - type: textarea
+    id: what
+    attributes:
+      label: Problem
+      placeholder: What is wrong or missing.
+    validations:
+      required: true

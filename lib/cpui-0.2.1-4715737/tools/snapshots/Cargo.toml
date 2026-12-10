@@ -1,0 +1,15 @@
+[package]
+name = "cpui-snapshots"
+description = "Draws example screens to PNGs for visual checks, and measures the catalog rows for the documentation site. Not published."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+
+[dependencies]
+cpui.workspace = true
+cpui-render.workspace = true
+
+[lints]
+workspace = true

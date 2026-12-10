@@ -1,0 +1,11 @@
+[workspace]
+resolver = "2"
+members = ["proxelar-cli", "proxelar-proto", "proxyapi", "proxyapi_models"]
+default-members = ["proxelar-cli"]
+
+[workspace.package]
+rust-version = "1.97.1"
+
+[profile.release]
+codegen-units = 1
+lto = true

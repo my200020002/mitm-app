@@ -1,0 +1,27 @@
+name: Feature request
+description: Suggest a widget, an option or a capability.
+type: Feature
+body:
+  - type: textarea
+    id: need
+    attributes:
+      label: Use case
+      placeholder: What you are building, and what is missing for it.
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed solution
+      placeholder: How you would like it to behave, with code if it helps.
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives
+      placeholder: What you do today instead.
+  - type: dropdown
+    id: platforms
+    attributes:
+      label: Platforms
+      multiple: true
+      options: [All platforms, Windows, macOS, Linux (X11), Linux (Wayland), Android, iOS, Web]

@@ -1,0 +1,13 @@
+# 编译产物（约 6.4G，绝不入库）
+/target/
+
+# 运行时状态（抓包统计等，每次运行都变）
+/mitt-state.json
+
+# 自检临时目录
+_selftest_ca/
+_selftest_saved/
+
+# 临时文件
+*.tmp
+.DS_Store
