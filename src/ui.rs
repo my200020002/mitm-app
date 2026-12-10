@@ -4,7 +4,7 @@ use crate::config;
 use crate::model::{AppConfig, AppState, BinaryConfig, BodyLimits, FlowRow, OnExists, Rule};
 use crate::proxy::{EngineEvent, EngineHandle};
 use crate::util;
-use cpui::{Align, App, Color, Scrollbar, Sizing, Sort, TableColumn, Ui};
+use cpui::{Align, App, Color, IconName, Scrollbar, Sizing, Sort, TableColumn, Ui};
 use std::cmp::Ordering;
 use std::collections::VecDeque;
 use std::sync::mpsc::Receiver;
@@ -448,70 +448,106 @@ impl MitmApp {
 
     // ---------- 顶部状态条 ----------
     fn top_bar(&mut self, ui: &mut Ui<'_>) {
-        let dot = if self.running { "●" } else { "○" };
-        ui.row().w_fill().gap(10).children(|ui| {
-            ui.heading("MITM 抓包工具");
-            let accent = ui.theme().accent;
-            let fg = ui.theme().foreground;
-            let status_color = if self.running { accent } else { fg };
-            ui.text(format_args!("{dot} {}", self.status))
-                .text_color(status_color);
-            ui.spacer();
-            if self.running {
-                if ui.button("停止").danger().clicked() {
-                    self.stop_proxy();
+        let t = ui.theme();
+        ui.row()
+            .w_fill()
+            .gap(12)
+            .px(14)
+            .py(10)
+            .bg(t.surface)
+            .bordered()
+            .rounded_lg()
+            .children(|ui| {
+                // 品牌标识
+                ui.icon(IconName::Globe).text_color(t.accent);
+                ui.title("MITM 抓包工具");
+                ui.vertical_separator();
+                // 运行状态：徽章直观区分停止 / 运行；详细状态仅在有意义时补充显示
+                if self.running {
+                    ui.badge("运行中").success().icon(IconName::Play);
+                    if self.status != "正在启动…" {
+                        ui.text(&self.status).muted().text_sm();
+                    }
+                } else {
+                    ui.badge("未启动").icon(IconName::Pause);
+                    if self.status != "未启动" {
+                        ui.text(&self.status).muted().text_sm();
+                    }
                 }
-            } else if ui.button("启动").primary().clicked() {
-                self.start_proxy();
-            }
-            if ui.button("设置").clicked() {
-                self.proxy_draft = self.cfg.proxy.clone();
-                self.cleanup_draft = self.cfg.cleanup.clone();
-                ui.open_dialog("settings");
-            }
-        });
+
+                ui.spacer();
+
+                if self.running {
+                    if ui.button("停止").icon(IconName::Stop).danger().clicked() {
+                        self.stop_proxy();
+                    }
+                } else if ui.button("启动").icon(IconName::Play).primary().clicked() {
+                    self.start_proxy();
+                }
+                if ui.button("设置").icon(IconName::Gear).clicked() {
+                    self.proxy_draft = self.cfg.proxy.clone();
+                    self.cleanup_draft = self.cfg.cleanup.clone();
+                    ui.open_dialog("settings");
+                }
+            });
     }
 
     // ---------- 页签 ----------
     fn tabs(&mut self, ui: &mut Ui<'_>) {
-        ui.row().w_fill().gap(4).children(|ui| {
-            for tab in [Tab::Traffic, Tab::Rules, Tab::Log] {
-                let active = self.tab == tab;
-                let label = if active {
-                    format!("● {}", tab.label())
-                } else {
-                    format!("  {}  ", tab.label())
-                };
-                if ui.button(label).clicked() {
-                    self.tab = tab;
+        // 分段式页签：选中项用强调色填充，其余为幽灵按钮，带图标。
+        let t = ui.theme();
+        ui.row()
+            .w_fill()
+            .gap(6)
+            .px(4)
+            .py(3)
+            .bg(t.muted)
+            .rounded(t.radius)
+            .children(|ui| {
+                for tab in [Tab::Traffic, Tab::Rules, Tab::Log] {
+                    let active = self.tab == tab;
+                    let icon = match tab {
+                        Tab::Traffic => IconName::List,
+                        Tab::Rules => IconName::Filter,
+                        Tab::Log => IconName::Clock,
+                    };
+                    let btn = ui.button(tab.label()).icon(icon);
+                    let btn = if active { btn.primary() } else { btn.ghost() };
+                    if btn.clicked() {
+                        self.tab = tab;
+                    }
                 }
-            }
-        });
+            });
     }
 
     // ---------- 流量页 ----------
     fn traffic_page(&mut self, ui: &mut Ui<'_>) {
         let t = ui.theme();
         // 工具条
-        ui.row().w_fill().gap(8).children(|ui| {
-            ui.text_input(&mut self.search).placeholder("快速过滤：host / path / saved:yes");
-            if ui.button("查询").clicked() {
+        ui.row().w_fill().gap(8).py(2).children(|ui| {
+            ui.text_input(&mut self.search)
+                .placeholder("快速过滤：host / path / saved:yes")
+                .icon(IconName::Search);
+            if ui.button("查询").icon(IconName::Filter).clicked() {
                 self.find_draft = self.find.clone();
                 ui.open_dialog("find");
             }
-            if ui.button("清除着色").small().clicked() {
+            if ui.button("清除着色")
+                .icon(IconName::EyeOff)
+                .small()
+                .clicked()
+            {
                 self.find.highlight = false;
                 self.find_draft.highlight = false;
             }
-            if ui.button("清屏").small().clicked() {
+            if ui.button("清屏").icon(IconName::Trash).small().clicked() {
                 self.clean_ui_data();
             }
-            ui.text(format_args!(
-                "{} 条（缓存上限 {}）",
-                self.flows.len(),
-                self.cfg.cleanup.ui_max_rows
-            ))
-            .muted();
+            ui.spacer();
+            ui.badge(format!("{} 条", self.flows.len())).tone(cpui::Tone::Neutral);
+            ui.text(format_args!("缓存上限 {}", self.cfg.cleanup.ui_max_rows))
+                .muted()
+                .text_sm();
         });
 
         // 快速过滤 + 查询过滤
@@ -628,11 +664,15 @@ impl MitmApp {
                         row.text(&r.host);
                         row.text(&r.path).truncate();
                         let status_color = if (200..300).contains(&r.status) {
+                            t.success
+                        } else if (300..400).contains(&r.status) {
                             t.accent
+                        } else if (400..500).contains(&r.status) {
+                            t.warning
                         } else {
-                            t.foreground
+                            t.danger
                         };
-                        row.text(r.status).text_color(status_color);
+                        row.text(r.status).font_semibold().text_color(status_color);
                         row.text(&r.mime).muted().text_sm();
                         row.text(util::format_size(r.size)).muted().text_sm();
                         row.text(&r.rule).muted().text_sm();
@@ -663,20 +703,35 @@ impl MitmApp {
                             ui.spacer();
                         }
                         // 详情区标题栏：设置 / 收起 都靠右
+                        let dt = ui.theme();
                         ui.row().w_fill().gap(8).py(2).children(|ui| {
+                            ui.icon(IconName::PanelBottom).text_color(dt.accent);
                             ui.text(if collapsed { "详情（已收起）" } else { "详情" })
-                                .font_semibold().text_sm();
+                                .font_semibold()
+                                .text_sm();
                             ui.spacer();
-                            if ui.button("详情设置").small().clicked() {
+                            if ui.button("详情设置")
+                                .icon(IconName::Gear)
+                                .small()
+                                .clicked()
+                            {
                                 open_detail_settings = true;
                             }
                             // 收起/展开必须是可切换的按钮，否则收起后无法再次展开
                             if collapsed {
-                                if ui.button("▴ 展开").small().clicked() {
+                                if ui.button("展开")
+                                    .icon(IconName::ChevronUp)
+                                    .small()
+                                    .clicked()
+                                {
                                     self.detail_collapsed = false;
                                     toggle_clicked = true;
                                 }
-                            } else if ui.button("▾ 收起").small().clicked() {
+                            } else if ui.button("收起")
+                                .icon(IconName::ChevronDown)
+                                .small()
+                                .clicked()
+                            {
                                 self.detail_collapsed = true;
                                 toggle_clicked = true;
                             }
@@ -690,10 +745,14 @@ impl MitmApp {
                                     self.image_cache.as_ref(), self.req_res_ratio, self.text_wrap,
                                 );
                             } else {
-                                ui.text("点击上方流量行查看详情").muted().text_sm();
+                                ui.empty("暂无选中流量")
+                                    .icon(IconName::Inbox)
+                                    .description("点击上方流量表中的任意一行查看 Request / Response 详情");
                             }
                         } else {
-                            ui.text("点击上方流量行查看详情").muted().text_sm();
+                            ui.empty("暂无选中流量")
+                                .icon(IconName::Inbox)
+                                .description("点击上方流量表中的任意一行查看 Request / Response 详情");
                         }
                     });
             });
@@ -778,22 +837,27 @@ impl MitmApp {
             (3, "JSON"),
             (4, "ImageView"),
         ];
-        let panel_bg = ui.theme().surface;
+        let t = ui.theme();
+        let panel_bg = t.surface;
         // Req/Res 宽度分割比，避免长文本把另一侧挤没
         let ratio = req_res_ratio.clamp(0.05, 0.95);
         // 预留 4% 宽度给两栏之间 10px 的 gap，避免 Percent 相加越界
         let req_w = Sizing::Percent((ratio * 0.96).max(0.01));
         let res_w = Sizing::Percent(((1.0 - ratio) * 0.96).max(0.01));
+        let status_ok = (200..300).contains(&r.status);
 
         ui.row().w_fill().h(Sizing::Grow(1.0)).gap(10).py(2).children(|ui| {
             // ---- Request 卡片 ----
-            ui.column().w(req_w).h_fill().gap(4).px(10).py(6).bg(panel_bg)
-                .bordered().rounded_md().children(|ui| {
-                ui.text(format_args!(
-                    "Request  #{} {} {}",
-                    r.seq, r.method, r.path
-                ))
-                .font_semibold().text_sm();
+            ui.column().w(req_w).h_fill().gap(5).px(12).py(8).bg(panel_bg)
+                .bordered().rounded_lg().shadow_sm().children(|ui| {
+                ui.row().w_fill().gap(8).children(|ui| {
+                    ui.icon(IconName::ArrowRight).text_color(t.accent);
+                    ui.text(format_args!("#{}  {}", r.seq, r.method))
+                        .font_semibold();
+                    ui.badge("Request").primary();
+                    ui.spacer();
+                    ui.text(&r.path).muted().text_sm().truncate();
+                });
                 ui.tabs(req_tab, &req_tabs).line();
                 ui.scroll().both_axes().w_fill().h(Sizing::Grow(1.0)).bg(panel_bg).scrollbar(Scrollbar::Auto).children(|ui| {
                     let text = if *req_tab == 0 {
@@ -805,18 +869,18 @@ impl MitmApp {
                 });
             });
             // ---- Response 卡片 ----
-            ui.column().w(res_w).h_fill().gap(4).px(10).py(6).bg(panel_bg)
-                .bordered().rounded_md().children(|ui| {
-                let enc = if r.content_encoding.is_empty() {
-                    String::new()
-                } else {
-                    format!(" · {}", r.content_encoding)
-                };
-                ui.text(format_args!(
-                    "Response  {} · {} · {}{}",
-                    r.status, r.mime, util::format_size(r.size), enc
-                ))
-                .font_semibold().text_sm();
+            ui.column().w(res_w).h_fill().gap(5).px(12).py(8).bg(panel_bg)
+                .bordered().rounded_lg().shadow_sm().children(|ui| {
+                ui.row().w_fill().gap(8).children(|ui| {
+                    ui.icon(IconName::ArrowLeft)
+                        .text_color(if status_ok { t.success } else { t.warning });
+                    ui.text(r.status).font_semibold()
+                        .text_color(if status_ok { t.success } else { t.warning });
+                    let badge = ui.badge("Response");
+                    if status_ok { badge.success() } else { badge.warning() };
+                    ui.spacer();
+                    ui.text(&r.mime).muted().text_sm();
+                });
                 ui.tabs(res_tab, &res_tabs).line();
                 ui.scroll().both_axes().w_fill().h(Sizing::Grow(1.0)).bg(panel_bg).scrollbar(Scrollbar::Auto).children(|ui| {
                     match *res_tab {
@@ -965,14 +1029,15 @@ impl MitmApp {
 
         let mut add = false;
         let mut delete = false;
-        ui.row().w_fill().gap(8).children(|ui| {
-            if ui.button("+ 新建规则").primary().clicked() {
+        ui.row().w_fill().gap(8).py(2).children(|ui| {
+            if ui.button("新建规则").icon(IconName::Plus).primary().clicked() {
                 add = true;
             }
-            if ui.button("删除").danger().clicked() {
+            if ui.button("删除").icon(IconName::Trash).danger().clicked() {
                 delete = true;
             }
-            ui.text("双击行编辑规则").muted();
+            ui.spacer();
+            ui.text("双击行编辑规则").muted().text_sm();
         });
 
         let rows: Vec<(usize, RuleView)> = self
@@ -1108,10 +1173,21 @@ impl MitmApp {
     }
 
     fn metric(&self, ui: &mut Ui<'_>, label: &str, value: &str) {
-        ui.column().gap(2).px(12).py(8).children(|ui| {
-            ui.text(label).muted().text_sm();
-            ui.text(value).font_semibold().tabular_nums(true);
-        });
+        let t = ui.theme();
+        ui.card()
+            .w(Sizing::Grow(1.0))
+            .px(16)
+            .py(12)
+            .children(|ui| {
+                ui.column().gap(4).children(|ui| {
+                    ui.text(label).muted().text_sm();
+                    ui.text(value)
+                        .font_semibold()
+                        .text_color(t.accent)
+                        .text_size(t.font_size_heading)
+                        .tabular_nums(true);
+                });
+            });
     }
 
     // ---------- 规则编辑弹窗 ----------
@@ -1171,8 +1247,11 @@ impl MitmApp {
                 s.cleanup_count,
             )
         };
+        let t = ui.theme();
         ui.row().w_fill().gap(8).py(4).children(|ui| {
-            ui.text(format_args!("最近保存 {} 条（上限 100）", recent.len())).font_semibold();
+            ui.icon(IconName::Clock).text_color(t.accent);
+            ui.text("最近保存").font_semibold();
+            ui.badge(recent.len()).primary();
             ui.spacer();
             ui.text(format_args!(
                 "上次清理: {}",
@@ -1182,23 +1261,23 @@ impl MitmApp {
                     &last_cleanup
                 }
             ))
-            .muted();
-            ui.text(format_args!("清理次数: {cleanup_count}")).muted();
+            .muted()
+            .text_sm();
+            ui.vertical_separator();
+            ui.text(format_args!("清理 {cleanup_count} 次")).muted().text_sm();
         });
 
-        let stripe = ui.theme().background.mix(ui.theme().foreground, 0.035);
+        let stripe = t.background.mix(t.foreground, 0.03);
         let count = recent.len();
-        ui.list(count).row_height(26).fill().show(|ui, i| {
+        ui.list(count).row_height(28).fill().show(|ui, i| {
             let rec = &recent[count - 1 - i];
-            let bg = if i % 2 == 1 {
-                stripe
-            } else {
-                ui.theme().background
-            };
+            let bg = if i % 2 == 1 { stripe } else { t.background };
             ui.row().w_fill().gap(8).px(12).bg(bg).children(|ui| {
-                ui.text(&rec.time).muted().w(160);
-                ui.text(&rec.host).w(160);
-                ui.text(&rec.rule).w(100).muted();
+                ui.text(&rec.time).muted().w(160).text_sm();
+                ui.text(&rec.host).w(160).font_semibold();
+                ui.column().w(100).children(|ui| {
+                    ui.badge(&rec.rule);
+                });
                 ui.text(&rec.path).w_fill().mono().text_sm().truncate();
             });
         });
