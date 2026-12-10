@@ -1454,18 +1454,18 @@ impl MitmApp {
         let ca_dir_now = self.proxy_draft.ca_dir.clone();
         let ca_result_now = self.ca_verify_result.clone();
         let mut verify_result: Option<String> = None;
-        let mut close_to_tray_draft = self.close_to_tray_draft;
         let proxy = &mut self.proxy_draft;
         let cleanup = &mut self.cleanup_draft;
         let mut save = false;
         let mut close = false;
 
+        let ca_shown = verify_result.clone().unwrap_or_else(|| ca_result_now.clone());
+
         ui.dialog("settings").title("设置").children(|ui| {
-            ui.column().w_fill().gap(6).py(8).children(|ui| {
-                ui.text("全局").font_semibold();
+            ui.column().w_fill().gap(4).py(6).children(|ui| {
                 ui.row().w_fill().gap(8).children(|ui| {
-                    ui.checkbox(&mut close_to_tray_draft, "关闭到托盘");
-                    ui.text("选中后点 X 最小化到托盘；退出请用托盘右键菜单").muted().text_sm();
+                    ui.checkbox(&mut self.close_to_tray_draft, "关闭到托盘");
+                    ui.text("点 X 最小化到托盘，右键托盘图标退出（保存后生效）").muted().text_sm();
                 });
 
                 ui.text("代理").font_semibold();
@@ -1495,17 +1495,15 @@ impl MitmApp {
                         verify_result = Some(crate::proxy::verify_ca(&ca_dir_now));
                     }
                 });
+                if !ca_shown.is_empty() {
+                    ui.row().w_fill().gap(8).children(|ui| {
+                        ui.text("").w(90);
+                        ui.text(ca_shown.clone()).muted().text_sm();
+                    });
+                }
                 ui.row().w_fill().gap(8).children(|ui| {
-                    ui.text("").w(90);
-                    let shown = verify_result.clone().unwrap_or_else(|| ca_result_now.clone());
-                    ui.text(shown).muted().text_sm();
-                });
-                ui.row().w_fill().gap(8).children(|ui| {
-                    ui.text("上游代理").w(90);
-                    ui.text_input(&mut proxy.upstream_proxy).placeholder("留空=直连");
-                });
-                ui.row().w_fill().gap(8).children(|ui| {
-                    ui.text("上游认证").w(90);
+                    ui.text("上游").w(90);
+                    ui.text_input(&mut proxy.upstream_proxy).placeholder("代理地址，留空=直连");
                     ui.text_input(&mut proxy.upstream_auth).placeholder("USER:PASS");
                 });
                 ui.row().w_fill().gap(8).children(|ui| {
@@ -1526,16 +1524,14 @@ impl MitmApp {
 
                 ui.text("清理").font_semibold();
                 ui.row().w_fill().gap(8).children(|ui| {
-                    ui.checkbox(&mut cleanup.backend_auto, "后台会话自动清理");
-                });
-                ui.row().w_fill().gap(8).children(|ui| {
-                    ui.text("后台间隔").w(110);
-                    ui.number_input(&mut cleanup.backend_interval_seconds, 1..=86400);
+                    ui.checkbox(&mut cleanup.backend_auto, "后台自动清理");
+                    ui.text("间隔").w(40);
+                    ui.number_input(&mut cleanup.backend_interval_seconds, 1..=86400).w(70);
                     ui.text("秒").muted();
                 });
                 ui.row().w_fill().gap(8).children(|ui| {
-                    ui.text("界面缓存").w(110);
-                    ui.number_input(&mut cleanup.ui_max_rows, 10..=100000);
+                    ui.text("界面缓存").w(70);
+                    ui.number_input(&mut cleanup.ui_max_rows, 10..=100000).w(120);
                     ui.text("条").muted();
                 });
 
@@ -1558,9 +1554,8 @@ impl MitmApp {
         if save {
             self.cfg.proxy = self.proxy_draft.clone();
             self.cfg.cleanup = self.cleanup_draft.clone();
-            self.cfg.ui.close_to_tray = close_to_tray_draft;
-            self.close_to_tray = close_to_tray_draft;
-            self.close_to_tray_draft = close_to_tray_draft;
+            self.cfg.ui.close_to_tray = self.close_to_tray_draft;
+            self.close_to_tray = self.close_to_tray_draft;
             self.save_all();
             if let Some(h) = &self.engine {
                 h.reload_rules(self.cfg.rules.clone());
