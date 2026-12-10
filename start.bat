@@ -1,6 +1,6 @@
 @echo off
 cd /d "%~dp0"
-echo Building mitt-app (first run downloads deps)...
+echo Building mitm-app (first run downloads deps)...
 cargo build --release
 if errorlevel 1 (
   echo BUILD FAILED
@@ -8,4 +8,4 @@ if errorlevel 1 (
   exit /b 1
 )
 echo Starting...
-.\target\release\mitt-app.exe
+.\target\release\mitm-app.exe

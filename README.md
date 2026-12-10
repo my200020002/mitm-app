@@ -1,11 +1,11 @@
-# Mitt 图片落地器（proxelar 二开 · 单 exe）
+# MITM 抓包工具（proxelar 二开 · 单 exe）
 
 基于 [proxelar](https://github.com/emanuele-em/proxelar) 的代理内核 `proxyapi` 二次开发。
 **一个 exe = 界面 + 代理 + 存图 + 清理**，没有子进程、没有 WebSocket、没有 token、没有 JSON 数组序列化。
 
 ## 和旧方案（mitt-gui）的区别
 
-| | 旧方案 mitt-gui | 本方案 mitt-app |
+| | 旧方案 mitt-gui | 本方案 mitm-app |
 |---|---|---|
 | 进程 | GUI + proxelar.exe 两个进程 | **单进程单 exe** |
 | 通信 | GUI 拉子进程、抓 token、连 ws | 进程内 mpsc 事件通道 |
@@ -23,20 +23,20 @@ start.bat
 
 ```bat
 cargo build --release
-.\target\release\mitt-app.exe
+.\target\release\mitm-app.exe
 ```
 
 当前阶段请先用 debug 版验证：
 
 ```bat
 cargo build
-.\target\debug\mitt-app.exe
+.\target\debug\mitm-app.exe
 ```
 
 后端自检（不进 GUI，验证 CA、存图、事件唤醒、启动/停止全链路）：
 
 ```bat
-.\target\debug\mitt-app.exe --selftest
+.\target\debug\mitm-app.exe --selftest
 ```
 
 > Windows 下 exe 使用 GUI 子系统，双击运行**不会**出现命令行黑窗口；`--selftest` 从终端运行时会自动挂回父控制台输出日志。

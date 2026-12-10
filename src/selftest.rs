@@ -1,5 +1,5 @@
 //! 纯后端自检：不起 GUI，验证进程内代理 → 事件流 → 规则匹配 → 存图全链路。
-//! 用法：mitt-app.exe --selftest
+//! 用法：mitm-app.exe --selftest
 
 use crate::model::{AppConfig, MatchField, Rule};
 use crate::proxy::{self, EngineEvent};
@@ -18,7 +18,7 @@ const PNG: &[u8] = &[
 ];
 
 pub fn run() {
-    println!("=== Mitt 后端自检 ===\n");
+    println!("=== MITM 后端自检 ===\n");
 
     // 0) 解压与 JSON 视图
     let dec_ok = proxy::selftest_decompress_json();

@@ -228,7 +228,7 @@ struct RuleView {
     dir: String,
 }
 
-pub struct MittApp {
+pub struct MitmApp {
     cfg: AppConfig,
     drafts: Vec<RuleDraft>,
     state: Arc<Mutex<AppState>>,
@@ -304,7 +304,7 @@ pub struct MittApp {
     ca_verify_result: String,
 }
 
-impl MittApp {
+impl MitmApp {
     pub fn new(cfg: AppConfig, state: AppState, evt_rx: Receiver<EngineEvent>) -> Self {
         let drafts = cfg.rules.iter().map(RuleDraft::from).collect();
         let proxy_draft = cfg.proxy.clone();
@@ -450,7 +450,7 @@ impl MittApp {
     fn top_bar(&mut self, ui: &mut Ui<'_>) {
         let dot = if self.running { "●" } else { "○" };
         ui.row().w_fill().gap(10).children(|ui| {
-            ui.heading("Mitt 图片落地器");
+            ui.heading("MITM 抓包工具");
             let accent = ui.theme().accent;
             let fg = ui.theme().foreground;
             let status_color = if self.running { accent } else { fg };
@@ -1487,7 +1487,7 @@ fn rule_fields(ui: &mut Ui<'_>, d: &mut RuleDraft) {
     }
 }
 
-impl Drop for MittApp {
+impl Drop for MitmApp {
     fn drop(&mut self) {
         // 点窗口 X 时 cpui::run 返回并 drop 这里；必须主动停引擎并 join 线程，
         // 否则 tokio runtime 线程还活着，任务管理器里进程不会退出。
@@ -1500,7 +1500,7 @@ impl Drop for MittApp {
     }
 }
 
-impl App for MittApp {
+impl App for MitmApp {
     fn update(&mut self, app: &mut cpui::AppControl<'_>) {
         // 保存唤醒器：引擎线程发事件时会调用它，触发本 update 去 drain 事件。
         if self.ui_waker.is_none() {
