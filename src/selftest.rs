@@ -100,6 +100,21 @@ pub fn run() {
     println!("[3] 进程内代理已启动");
     println!("[3a] CA 验证按钮: {}", proxy::verify_ca(&ca.to_string_lossy()));
 
+    // [3b] 端口占用诊断：此刻 18081 正被本进程监听，应能查出至少一个进程。
+    let listeners = crate::sysinfo::find_listeners(18081);
+    println!(
+        "[3b] 端口占用诊断 18081: 找到 {} 个进程 {}",
+        listeners.len(),
+        if listeners.is_empty() {
+            "（预期应有 1 个：本进程）"
+        } else {
+            ""
+        }
+    );
+    for p in &listeners {
+        println!("       PID {} {} path={}", p.pid, p.name, p.path);
+    }
+
     // 4) 通过代理请求图片（明文 HTTP，绝对 URI 形式）
     match std::net::TcpStream::connect("127.0.0.1:18081") {
         Ok(mut s) => {

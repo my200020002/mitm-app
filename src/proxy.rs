@@ -28,6 +28,8 @@ pub enum EngineEvent {
     Cleaned(String),
     /// 引擎状态文字（启动成功 / 错误 / 停止）
     Status(String),
+    /// 启动失败（含完整错误，界面弹窗显示并诊断端口占用）
+    StartFailed(String),
     /// 引擎已彻底停止
     Stopped,
 }
@@ -103,7 +105,7 @@ pub fn start_engine(
         {
             Ok(rt) => rt,
             Err(e) => {
-                let _ = evt.send(EngineEvent::Status(format!("运行时创建失败: {e}")));
+                let _ = evt.send(EngineEvent::StartFailed(format!("运行时创建失败: {e}")));
                 let _ = evt.send(EngineEvent::Stopped);
                 return;
             }
@@ -735,7 +737,7 @@ fn body_text(bytes: &[u8], cap: usize) -> String {
 }
 
 fn fail(evt: &EventSink, msg: String) {
-    let _ = evt.send(EngineEvent::Status(msg));
+    let _ = evt.send(EngineEvent::StartFailed(msg));
     let _ = evt.send(EngineEvent::Stopped);
 }
 

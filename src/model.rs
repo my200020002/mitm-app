@@ -243,6 +243,44 @@ pub struct UiConfig {
     pub text_wrap: bool,
 }
 
+/// 窗口状态持久化：位置、大小、最大化。存到独立的 window-state.json。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WindowState {
+    /// 窗口左上角 x（逻辑像素）。None 表示未记录，用居中。
+    #[serde(default)]
+    pub x: Option<f32>,
+    #[serde(default)]
+    pub y: Option<f32>,
+    /// 内容区大小（逻辑像素）
+    #[serde(default = "default_win_w")]
+    pub width: f32,
+    #[serde(default = "default_win_h")]
+    pub height: f32,
+    /// 是否最大化
+    #[serde(default)]
+    pub maximized: bool,
+}
+
+fn default_win_w() -> f32 {
+    1280.0
+}
+
+fn default_win_h() -> f32 {
+    820.0
+}
+
+impl Default for WindowState {
+    fn default() -> Self {
+        Self {
+            x: None,
+            y: None,
+            width: default_win_w(),
+            height: default_win_h(),
+            maximized: false,
+        }
+    }
+}
+
 fn default_detail_height() -> f32 {
     300.0
 }

@@ -1,6 +1,6 @@
 //! 配置文件读写。config.json 由人编辑，mitt-state.json 由程序写。
 
-use crate::model::{AppConfig, AppState};
+use crate::model::{AppConfig, AppState, WindowState};
 use std::path::{Path, PathBuf};
 
 pub fn app_dir() -> PathBuf {
@@ -13,6 +13,26 @@ pub fn config_path() -> PathBuf {
 
 pub fn state_path() -> PathBuf {
     app_dir().join("mitt-state.json")
+}
+
+pub fn window_state_path() -> PathBuf {
+    app_dir().join("window-state.json")
+}
+
+pub fn load_window_state() -> WindowState {
+    let path = window_state_path();
+    if !path.exists() {
+        return WindowState::default();
+    }
+    match std::fs::read_to_string(&path) {
+        Ok(text) => serde_json::from_str(&text).unwrap_or_default(),
+        Err(_) => WindowState::default(),
+    }
+}
+
+pub fn save_window_state(state: &WindowState) {
+    let text = serde_json::to_string_pretty(state).unwrap_or_default();
+    let _ = atomic_write(&window_state_path(), text.as_bytes());
 }
 
 pub fn load_config() -> AppConfig {

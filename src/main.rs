@@ -7,6 +7,7 @@ mod config;
 mod model;
 mod proxy;
 mod selftest;
+mod sysinfo;
 mod theme;
 mod ui;
 mod util;
@@ -30,18 +31,23 @@ fn main() -> Result<(), cpui::Error> {
 
     let cfg = config::load_config();
     let state = config::load_state();
+    let win_state = config::load_window_state();
 
     // 引擎 → 界面 的事件通道。引擎由界面在"启动"时创建，
     // 这里先建一个占位接收端；MitmApp::start_proxy 会替换它。
     let (_tx, rx) = mpsc::channel::<proxy::EngineEvent>();
 
-    let options = Options::new("MITM 抓包工具")
-        .size(1280, 820)
+    // 窗口：有上次保存的位置就还原，否则居中；尺寸用上次的。
+    let mut options = Options::new("MITM 抓包工具")
+        .size(win_state.width, win_state.height)
         .min_size(900.0, 600.0)
-        .centered()
         .icon(app_icon())
         .app_id("com.mitm.capture")
         .themes(theme::light(), theme::dark());
+    options = match (win_state.x, win_state.y) {
+        (Some(x), Some(y)) => options.position(x, y),
+        _ => options.centered(),
+    };
     cpui::run(options, MitmApp::new(cfg, state, rx))
 }
 

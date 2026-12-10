@@ -302,6 +302,19 @@ pub struct MitmApp {
     ui_waker: Option<cpui::Waker>,
     /// 设置里 CA 验证结果
     ca_verify_result: String,
+    /// 启动失败弹窗：完整错误文本
+    start_error: String,
+    /// 启动失败时诊断出的端口占用进程
+    start_error_procs: Vec<crate::sysinfo::PortProcess>,
+    /// 强制结束进程的操作结果提示
+    start_error_action: String,
+    /// 事件循环里请求打开启动失败弹窗（ui() 中消费）
+    pending_open_start_error: bool,
+
+    /// 上次保存的窗口状态（position/size/maximized）
+    win_state: crate::model::WindowState,
+    /// 是否已经恢复过窗口状态（首帧恢复一次）
+    win_restored: bool,
 }
 
 impl MitmApp {
@@ -311,6 +324,7 @@ impl MitmApp {
         let cleanup_draft = cfg.cleanup.clone();
         let body_limits_draft = cfg.body_limits.clone();
         let ui_cfg = cfg.ui.clone();
+        let win_state = crate::config::load_window_state();
         Self {
             cfg,
             drafts,
@@ -355,6 +369,12 @@ impl MitmApp {
             cleanup_draft,
             ui_waker: None,
             ca_verify_result: String::new(),
+            start_error: String::new(),
+            start_error_procs: Vec::new(),
+            start_error_action: String::new(),
+            pending_open_start_error: false,
+            win_state,
+            win_restored: false,
         }
     }
 
@@ -380,6 +400,16 @@ impl MitmApp {
                 EngineEvent::Cleaned(_) => {}
                 EngineEvent::Status(s) => {
                     self.status = s;
+                }
+                EngineEvent::StartFailed(msg) => {
+                    self.status = format!("启动失败: {msg}");
+                    self.running = false;
+                    self.start_error = msg;
+                    self.start_error_action.clear();
+                    // 诊断占用当前监听端口的进程（端口占用是最常见的启动失败原因）
+                    let port = self.cfg.proxy.port;
+                    self.start_error_procs = crate::sysinfo::find_listeners(port);
+                    self.pending_open_start_error = true;
                 }
                 EngineEvent::Stopped => {
                     self.running = false;
@@ -1511,6 +1541,91 @@ impl MitmApp {
             ui.close_dialog("settings");
         }
     }
+
+    // ---------- 启动失败诊断弹窗 ----------
+    fn start_error_dialog(&mut self, ui: &mut Ui<'_>) {
+        if !ui.is_dialog_open("start_error") {
+            return;
+        }
+        let mut close = false;
+        let mut kill: Option<u32> = None;
+        let mut retry = false;
+        let err = self.start_error.clone();
+        let procs = self.start_error_procs.clone();
+        let action = self.start_error_action.clone();
+        let port = self.cfg.proxy.port;
+
+        ui.dialog("start_error")
+            .title("代理启动失败")
+            .children(|ui| {
+                let danger = ui.theme().danger;
+                let surface = ui.theme().surface;
+                ui.column().w_fill().gap(10).py(8).children(|ui| {
+                    ui.text("代理未能启动，通常是监听端口被其他进程占用。").text_sm();
+                    // 错误详情：可选中复制
+                    ui.scroll().h(90.0).w_fill().children(|ui| {
+                        ui.text(&err).text_color(danger).selectable().text_sm();
+                    });
+
+                    ui.text(format_args!("监听端口 {port} 的进程：")).font_semibold().text_sm();
+                    if procs.is_empty() {
+                        ui.text("未发现占用该端口的进程。可能是权限不足、CA 证书错误，或错误来自其他配置。")
+                            .muted().text_sm();
+                    } else {
+                        for p in &procs {
+                            ui.column().w_fill().gap(2).px(10).py(6).bg(surface)
+                                .bordered().rounded(8.0).children(|ui| {
+                                ui.text(format_args!("{}  ·  PID {}", p.name, p.pid))
+                                    .font_semibold().text_sm();
+                                if !p.path.is_empty() {
+                                    ui.text(&p.path).muted().text_sm().selectable();
+                                }
+                                ui.row().gap(8).children(|ui| {
+                                    if ui.button("强制结束该进程").danger().small().clicked() {
+                                        kill = Some(p.pid);
+                                    }
+                                });
+                            });
+                        }
+                    }
+                    if !action.is_empty() {
+                        ui.text(&action).text_sm();
+                    }
+                    ui.text("强制结束会立即终止目标进程，未保存的数据可能丢失，请确认后操作。")
+                        .muted().text_sm();
+
+                    ui.row().w_fill().gap(8).py(8).children(|ui| {
+                        ui.spacer();
+                        if ui.button("重试启动").primary().clicked() {
+                            retry = true;
+                        }
+                        if ui.button("关闭").clicked() {
+                            close = true;
+                        }
+                    });
+                });
+            });
+
+        if let Some(pid) = kill {
+            self.start_error_action = match crate::sysinfo::terminate_process(pid) {
+                Ok(()) => {
+                    // 重新诊断，刷新列表
+                    let port = self.cfg.proxy.port;
+                    self.start_error_procs = crate::sysinfo::find_listeners(port);
+                    format!("已向进程 {pid} 发送结束信号，可点「重试启动」。")
+                }
+                Err(e) => e,
+            };
+        }
+        if retry {
+            ui.close_dialog("start_error");
+            self.start_error_action.clear();
+            self.start_proxy();
+        }
+        if close {
+            ui.close_dialog("start_error");
+        }
+    }
 }
 
 /// 规则编辑表单，供规则弹窗复用。
@@ -1586,6 +1701,12 @@ impl Drop for MitmApp {
 }
 
 impl App for MitmApp {
+    fn close_requested(&mut self, _window: cpui::Window) -> bool {
+        // 窗口关闭前把最新位置/尺寸/最大化状态写入 window-state.json。
+        crate::config::save_window_state(&self.win_state);
+        true
+    }
+
     fn update(&mut self, app: &mut cpui::AppControl<'_>) {
         // 保存唤醒器：引擎线程发事件时会调用它，触发本 update 去 drain 事件。
         if self.ui_waker.is_none() {
@@ -1601,6 +1722,35 @@ impl App for MitmApp {
     }
 
     fn ui(&mut self, ui: &mut Ui<'_>) {
+        // 引擎报告启动失败时，在下一帧打开诊断弹窗。
+        if self.pending_open_start_error {
+            self.pending_open_start_error = false;
+            ui.open_dialog("start_error");
+        }
+
+        // 首帧恢复最大化状态（size/position 已在 main.rs 的 Options 里设置）。
+        if !self.win_restored {
+            self.win_restored = true;
+            if self.win_state.maximized {
+                ui.set_window_maximized(true);
+            }
+        }
+
+        // 持续采集当前窗口状态到内存，关闭时由 close_requested 落盘。
+        // 最大化时窗口尺寸等于屏幕工作区，不覆盖记住的"恢复正常"尺寸。
+        if !ui.window_maximized() {
+            let (w, h) = ui.window_size();
+            if w > 0.0 && h > 0.0 {
+                self.win_state.width = w;
+                self.win_state.height = h;
+            }
+        }
+        self.win_state.maximized = ui.window_maximized();
+        if let Some((x, y)) = ui.window_position() {
+            self.win_state.x = Some(x);
+            self.win_state.y = Some(y);
+        }
+
         ui.column().w_fill().h_fill().gap(8).children(|ui| {
             self.top_bar(ui);
             self.tabs(ui);
@@ -1620,5 +1770,6 @@ impl App for MitmApp {
         ui.request_repaint_after(std::time::Duration::from_millis(500));
         self.settings_dialog(ui);
         self.detail_settings_dialog(ui);
+        self.start_error_dialog(ui);
     }
 }
