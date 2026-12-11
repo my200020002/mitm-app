@@ -104,6 +104,8 @@ struct FindFilter {
     header: bool,
     req: bool,
     res: bool,
+    /// 搜索 content-encoding 解压后的响应体与格式化 JSON
+    res_decompressed: bool,
     exclude_binary: bool,
     only_matches: bool,
     /// 是否给命中行着色（可用「清除着色」单独关掉，不影响过滤条件）
@@ -140,6 +142,7 @@ impl Default for FindFilter {
             header: false,
             req: false,
             res: false,
+            res_decompressed: false,
             exclude_binary: false,
             only_matches: false,
             highlight: true,
@@ -177,6 +180,15 @@ impl FindFilter {
             if row.res_headers.to_lowercase().contains(needle)
                 || row.res_body.to_lowercase().contains(needle)
                 || row.mime.to_lowercase().contains(needle)
+            {
+                return true;
+            }
+        }
+        if self.res_decompressed {
+            scoped = true;
+            // 解压后的响应体与格式化 JSON（gzip/br 场景真实内容在这里，res_body 是压缩乱码）
+            if row.res_decompressed_body.to_lowercase().contains(needle)
+                || row.res_json.to_lowercase().contains(needle)
             {
                 return true;
             }
@@ -376,7 +388,7 @@ impl MitmApp {
             text_wrap_draft: ui_cfg.text_wrap,
             image_cache_key: None,
             image_cache: None,
-            image_zoom: ui_cfg.image_zoom.clamp(0, 3),
+            image_zoom: ui_cfg.image_zoom.clamp(0, 5),
             detail_body_ready_id: None,
             selected_rule: 0,
             selected_rule_row: None,
@@ -810,7 +822,7 @@ impl MitmApp {
                                 Self::flow_detail_panel(
                                     ui, &r, &mut self.req_tab, &mut self.res_tab,
                                     self.image_cache.as_ref(), self.req_res_ratio, self.text_wrap,
-                                    body_ready, &mut self.image_zoom,
+                                    body_ready, &mut self.image_zoom, self.detail_height,
                                 );
                             } else {
                                 ui.empty("暂无选中流量")
@@ -920,8 +932,10 @@ impl MitmApp {
         wrap: bool,
         body_ready: bool,
         image_zoom: &mut u8,
+        detail_height: f32,
     ) {
-        // 适应宽度模式需要估算可用宽度：窗口宽 × Res 占比 − 两侧内边距/边框。
+        // 适应高宽（contain）需要估算可用宽高：
+        // 宽 = 窗口宽 × Res 占比 − 两侧内边距/边框；高 = 详情面板高 − 标题行/tab/缩放行/padding。
         let (window_w, _) = ui.window_size();
         let req_tabs = [(0usize, "Header"), (1, "Body")];
         let res_tabs = [
@@ -983,12 +997,14 @@ impl MitmApp {
                 ui.tabs(res_tab, &res_tabs).line();
                 // ImageView 缩放模式（仅图片 tab 显示）
                 if *res_tab == 4 {
-                    ui.row().w_fill().gap(10).py(2).children(|ui| {
+                    ui.row().w_fill().gap(8).py(2).children(|ui| {
                         ui.text("缩放").muted().text_sm();
-                        ui.radio(image_zoom, 0u8, "适应宽度");
-                        ui.radio(image_zoom, 1u8, "原始 1:1");
-                        ui.radio(image_zoom, 2u8, "200%");
+                        ui.radio(image_zoom, 0u8, "适应高宽");
+                        ui.radio(image_zoom, 1u8, "适应高");
+                        ui.radio(image_zoom, 2u8, "适应宽");
                         ui.radio(image_zoom, 3u8, "50%");
+                        ui.radio(image_zoom, 4u8, "100%");
+                        ui.radio(image_zoom, 5u8, "200%");
                     });
                 }
                 ui.scroll().both_axes().w_fill().h(Sizing::Grow(1.0)).bg(panel_bg).scrollbar(Scrollbar::Auto).children(|ui| {
@@ -1019,20 +1035,32 @@ impl MitmApp {
                         _ => {
                             if let Some(bitmap) = image {
                                 let (iw, ih) = bitmap.size();
-                                // 按模式算等比尺寸，避免只拉伸水平方向导致变形。
+                                // 等比缩放，避免只拉伸水平方向导致变形。
+                                let avail_w = (window_w * (1.0 - ratio) - 56.0).max(80.0);
+                                // 详情面板总高需扣掉卡片标题行、tab 行、缩放行与内边距。
+                                let avail_h = (detail_height - 104.0).max(60.0);
+                                let iw = iw.max(1) as f32;
+                                let ih = ih.max(1) as f32;
                                 let (dw, dh) = match *image_zoom {
-                                    // 适应宽度：等比缩放到卡片可用宽度，高度按比例
+                                    // 0 适应高宽（contain）：宽高都不超过可视区，整张图完整可见
                                     0 => {
-                                        let avail = (window_w * (1.0 - ratio) - 56.0).max(80.0);
-                                        let scale = avail / iw as f32;
-                                        (avail, ih as f32 * scale)
+                                        let s = (avail_w / iw).min(avail_h / ih);
+                                        (iw * s, ih * s)
                                     }
-                                    // 原始 1:1：像素原尺寸
-                                    1 => (iw as f32, ih as f32),
-                                    // 200%
-                                    2 => (iw as f32 * 2.0, ih as f32 * 2.0),
-                                    // 50%
-                                    _ => (iw as f32 * 0.5, ih as f32 * 0.5),
+                                    // 1 适应高：按可视高等比，宽度超出可横向滚动
+                                    1 => {
+                                        let s = avail_h / ih;
+                                        (iw * s, ih * s)
+                                    }
+                                    // 2 适应宽：等比缩放到卡片可用宽度，高度按比例（可能需纵向滚动）
+                                    2 => {
+                                        let s = avail_w / iw;
+                                        (iw * s, ih * s)
+                                    }
+                                    // 3=50% 4=100%(原始1:1) 5=200%
+                                    3 => (iw * 0.5, ih * 0.5),
+                                    4 => (iw, ih),
+                                    _ => (iw * 2.0, ih * 2.0),
                                 };
                                 ui.image(bitmap).alt("响应图片预览").size(dw, dh);
                             } else if r.mime.starts_with("image/") {
@@ -1069,10 +1097,11 @@ impl MitmApp {
                     ui.color_picker(&mut draft.color).presets(&FIND_COLOR_PRESETS);
                 });
                 ui.text("搜索范围（多选，全不选=host/path/方法/规则）").muted().text_sm();
-                ui.row().w_fill().gap(16).children(|ui| {
+                ui.row().w_fill().gap(12).children(|ui| {
                     ui.checkbox(&mut draft.header, "Header");
                     ui.checkbox(&mut draft.req, "Req");
                     ui.checkbox(&mut draft.res, "Res");
+                    ui.checkbox(&mut draft.res_decompressed, "Decompress");
                 });
                 ui.row().w_fill().gap(10).children(|ui| {
                     ui.checkbox(&mut draft.exclude_binary, "不搜索二进制流");

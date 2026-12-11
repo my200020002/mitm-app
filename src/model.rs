@@ -244,7 +244,7 @@ pub struct UiConfig {
     /// 点 X 关闭时最小化到系统托盘（false 则直接退出程序）
     #[serde(default = "default_close_to_tray")]
     pub close_to_tray: bool,
-    /// ImageView 缩放模式：0=适应宽度 1=原始1:1 2=放大200% 3=缩小50%
+    /// ImageView 缩放模式：0=适应高宽 1=适应高 2=适应宽 3=50% 4=100% 5=200%
     #[serde(default = "default_image_zoom")]
     pub image_zoom: u8,
 }
