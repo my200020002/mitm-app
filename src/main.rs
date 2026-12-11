@@ -32,7 +32,7 @@ fn main() -> Result<(), cpui::Error> {
 
     let cfg = config::load_config();
     let state = config::load_state();
-    let win_state = config::load_window_state();
+    let win_state = cfg.ui.window.clone();
 
     // 引擎 → 界面 的事件通道。引擎由界面在"启动"时创建，
     // 这里先建一个占位接收端；MitmApp::start_proxy 会替换它。

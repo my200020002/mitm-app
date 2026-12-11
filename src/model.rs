@@ -247,14 +247,17 @@ pub struct UiConfig {
     /// ImageView 缩放模式：0=适应高宽 1=适应高 2=适应宽 3=50% 4=100% 5=200%
     #[serde(default = "default_image_zoom")]
     pub image_zoom: u8,
+    /// 窗口状态：位置、大小、最大化（与其余界面偏好一起存于 config.json）
+    #[serde(default)]
+    pub window: WindowState,
 }
 
 fn default_image_zoom() -> u8 {
     0
 }
 
-/// 窗口状态持久化：位置、大小、最大化。存到独立的 window-state.json。
-#[derive(Debug, Clone, Serialize, Deserialize)]
+/// 窗口状态：位置、大小、最大化。作为 `ui.window` 存于 config.json。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct WindowState {
     /// 窗口左上角 x（逻辑像素）。None 表示未记录，用居中。
     #[serde(default)]
@@ -315,6 +318,7 @@ impl Default for UiConfig {
             text_wrap: default_text_wrap(),
             close_to_tray: default_close_to_tray(),
             image_zoom: default_image_zoom(),
+            window: WindowState::default(),
         }
     }
 }

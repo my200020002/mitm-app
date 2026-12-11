@@ -351,7 +351,7 @@ impl MitmApp {
         let cleanup_draft = cfg.cleanup.clone();
         let body_limits_draft = cfg.body_limits.clone();
         let ui_cfg = cfg.ui.clone();
-        let win_state = crate::config::load_window_state();
+        let win_state = ui_cfg.window.clone();
         Self {
             cfg,
             drafts,
@@ -517,6 +517,13 @@ impl MitmApp {
 
     fn save_all(&mut self) {
         self.commit_rules();
+        self.cfg.ui.window = self.win_state.clone();
+        let _ = config::save_config(&self.cfg);
+    }
+
+    /// 把运行时采集的窗口状态写回配置并落盘到 config.json。
+    fn persist_window_state(&mut self) {
+        self.cfg.ui.window = self.win_state.clone();
         let _ = config::save_config(&self.cfg);
     }
 
@@ -1825,8 +1832,8 @@ impl Drop for MitmApp {
 
 impl App for MitmApp {
     fn close_requested(&mut self, _window: cpui::Window) -> bool {
-        // 窗口关闭前把最新位置/尺寸/最大化状态写入 window-state.json。
-        crate::config::save_window_state(&self.win_state);
+        // 窗口关闭前把最新位置/尺寸/最大化状态写回 config.json。
+        self.persist_window_state();
         if self.close_to_tray {
             // 阻止关闭；close_requested 没有 AppControl，只能置标记并主动唤醒
             // 下一帧 update 去 hide_window。窗口拒绝关闭后不再产生重绘事件。
@@ -1858,17 +1865,19 @@ impl App for MitmApp {
         }
 
         // 托盘菜单：还原显示主窗口 / 真正退出程序。
-        if let Some(tray) = &self.tray {
-            while let Ok(event) = tray.try_recv() {
-                match event {
-                    crate::tray::TrayEvent::Restore => {
-                        app.focus_window(cpui::Window::MAIN);
-                    }
-                    crate::tray::TrayEvent::Quit => {
-                        crate::config::save_window_state(&self.win_state);
-                        app.close_window(cpui::Window::MAIN);
-                        app.quit();
-                    }
+        // 先收齐事件断开对 self.tray 的借用，再处理（Quit 需要 &mut self）。
+        let tray_events: Vec<_> = self.tray.as_ref()
+            .map(|t| std::iter::from_fn(|| t.try_recv().ok()).collect())
+            .unwrap_or_default();
+        for event in tray_events {
+            match event {
+                crate::tray::TrayEvent::Restore => {
+                    app.focus_window(cpui::Window::MAIN);
+                }
+                crate::tray::TrayEvent::Quit => {
+                    self.persist_window_state();
+                    app.close_window(cpui::Window::MAIN);
+                    app.quit();
                 }
             }
         }

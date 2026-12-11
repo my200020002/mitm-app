@@ -1,4 +1,4 @@
-//! 配置文件读写。config.json 由人编辑，mitt-state.json 由程序写。
+//! 配置文件读写。config.json 存用户配置与界面偏好，mitt-state.json 由程序写运行统计。
 
 use crate::model::{AppConfig, AppState, WindowState};
 use std::path::{Path, PathBuf};
@@ -15,24 +15,27 @@ pub fn state_path() -> PathBuf {
     app_dir().join("mitt-state.json")
 }
 
-pub fn window_state_path() -> PathBuf {
-    app_dir().join("window-state.json")
-}
-
-pub fn load_window_state() -> WindowState {
-    let path = window_state_path();
-    if !path.exists() {
-        return WindowState::default();
+/// 一次性迁移：旧版本把窗口状态存在独立的 window-state.json。
+/// 若存在且 config.json 尚无窗口偏好（仍是默认值），读入并写回 config.json，然后删除旧文件。
+fn migrate_window_state(cfg: &mut AppConfig) {
+    let old = app_dir().join("window-state.json");
+    if !old.exists() {
+        return;
     }
-    match std::fs::read_to_string(&path) {
-        Ok(text) => serde_json::from_str(&text).unwrap_or_default(),
-        Err(_) => WindowState::default(),
+    if cfg.ui.window != WindowState::default() {
+        // config.json 里已有非默认窗口偏好，以它为准，仅清理旧文件。
+        let _ = std::fs::remove_file(&old);
+        return;
     }
-}
-
-pub fn save_window_state(state: &WindowState) {
-    let text = serde_json::to_string_pretty(state).unwrap_or_default();
-    let _ = atomic_write(&window_state_path(), text.as_bytes());
+    if let Ok(text) = std::fs::read_to_string(&old) {
+        if let Ok(ws) = serde_json::from_str::<WindowState>(&text) {
+            if ws != WindowState::default() {
+                cfg.ui.window = ws;
+                let _ = save_config(cfg);
+            }
+        }
+    }
+    let _ = std::fs::remove_file(&old);
 }
 
 pub fn load_config() -> AppConfig {
@@ -44,7 +47,10 @@ pub fn load_config() -> AppConfig {
     }
     match std::fs::read_to_string(&path) {
         Ok(text) => match serde_json::from_str(&text) {
-            Ok(cfg) => cfg,
+            Ok(mut cfg) => {
+                migrate_window_state(&mut cfg);
+                cfg
+            }
             Err(e) => {
                 eprintln!("config.json 解析失败，使用默认配置: {e}");
                 AppConfig::default()
