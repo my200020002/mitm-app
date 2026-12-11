@@ -285,6 +285,12 @@ pub struct MitmApp {
     /// 当前选中行的解码图片缓存（避免每帧解码）
     image_cache_key: Option<u64>,
     image_cache: Option<cpui::Bitmap>,
+    /// ImageView 缩放模式：0=适应宽度 1=原始1:1 2=放大200% 3=缩小50%
+    image_zoom: u8,
+    /// 方案C：当前已「提交渲染完整正文」的选中 id。
+    /// 选中新行时先渲染轻量占位，下一帧才渲染完整 body，把大文本的排版卡顿
+    /// 从点击瞬间挪到下一帧。这里记录的是"已经渲染过完整正文的 id"。
+    detail_body_ready_id: Option<u64>,
 
     /// 规则页选中的规则下标（指向 drafts）
     selected_rule: usize,
@@ -370,6 +376,8 @@ impl MitmApp {
             text_wrap_draft: ui_cfg.text_wrap,
             image_cache_key: None,
             image_cache: None,
+            image_zoom: ui_cfg.image_zoom.clamp(0, 3),
+            detail_body_ready_id: None,
             selected_rule: 0,
             selected_rule_row: None,
             rule_sort: None,
@@ -685,6 +693,11 @@ impl MitmApp {
             DETAIL_MIN_HEIGHT
         };
 
+        // 方案C：本帧渲染详情用的 id 快照（表格点击在渲染之后才更新 selected_id）。
+        // 选中 id 变化时，本帧先画占位，下一帧才提交完整正文，避免点击瞬间排版大文本卡顿。
+        let render_id = self.selected_id;
+        let body_ready = render_id.is_some() && self.detail_body_ready_id == render_id;
+
         // 可拖动分隔条：上=流量表，下=详情面板。size_second 让像素值就是「下方面板高度」，
         // 鼠标拖动写回 pane_height；展开状态下同步回 detail_height。
         ui.resizable(&mut pane_height)
@@ -797,6 +810,7 @@ impl MitmApp {
                                 Self::flow_detail_panel(
                                     ui, &r, &mut self.req_tab, &mut self.res_tab,
                                     self.image_cache.as_ref(), self.req_res_ratio, self.text_wrap,
+                                    body_ready, &mut self.image_zoom,
                                 );
                             } else {
                                 ui.empty("暂无选中流量")
@@ -826,6 +840,16 @@ impl MitmApp {
                 }
                 self.selected_id = new_id;
             }
+        }
+        // 方案C：本帧若用旧 id 画了占位（或空选中变成新选中），把 ready 设为 null，
+        // 让下一帧以"占位"负责新 id；再下一帧才提交完整正文。这样点击帧不 measure 大文本。
+        if render_id != self.selected_id {
+            self.detail_body_ready_id = None;
+            ui.request_repaint();
+        } else if self.selected_id.is_some() && self.detail_body_ready_id != self.selected_id {
+            // 这一帧是新 id 的占位帧，下一帧提交完整正文。
+            self.detail_body_ready_id = self.selected_id;
+            ui.request_repaint();
         }
         // 选中行变化时解码一次图片，缓存避免每帧重解码
         let current_key = self.selected_id;
@@ -874,6 +898,18 @@ impl MitmApp {
         }
     }
 
+    /// 方案C：正文 tab 的延迟渲染。未就绪时只画一段固定短文本，
+    /// 避免点击瞬间同步排版几十 KB 大文本；下一帧再画完整正文。
+    /// Header 与 ImageView 不走这里，所以不会闪烁。
+    fn detail_body_text(ui: &mut Ui<'_>, text: &str, wrap: bool, ready: bool) {
+        if !ready {
+            // 固定短串，measure 极快，不触碰真正的 body 文本。
+            ui.text("<正文较长，正在载入…>").mono().text_sm().muted();
+        } else {
+            Self::detail_text(ui, text, wrap);
+        }
+    }
+
     fn flow_detail_panel(
         ui: &mut Ui<'_>,
         r: &FlowRow,
@@ -882,7 +918,11 @@ impl MitmApp {
         image: Option<&cpui::Bitmap>,
         req_res_ratio: f32,
         wrap: bool,
+        body_ready: bool,
+        image_zoom: &mut u8,
     ) {
+        // 适应宽度模式需要估算可用宽度：窗口宽 × Res 占比 − 两侧内边距/边框。
+        let (window_w, _) = ui.window_size();
         let req_tabs = [(0usize, "Header"), (1, "Body")];
         let res_tabs = [
             (0usize, "Header"),
@@ -920,7 +960,11 @@ impl MitmApp {
                     } else {
                         Self::body_or_placeholder(&r.req_body, r.binary, "<请求体为空>")
                     };
-                    Self::detail_text(ui, &text, wrap);
+                    if *req_tab == 0 {
+                        Self::detail_text(ui, &text, wrap);
+                    } else {
+                        Self::detail_body_text(ui, &text, wrap, body_ready);
+                    }
                 });
             });
             // ---- Response 卡片 ----
@@ -937,12 +981,22 @@ impl MitmApp {
                     ui.text(&r.mime).muted().text_sm();
                 });
                 ui.tabs(res_tab, &res_tabs).line();
+                // ImageView 缩放模式（仅图片 tab 显示）
+                if *res_tab == 4 {
+                    ui.row().w_fill().gap(10).py(2).children(|ui| {
+                        ui.text("缩放").muted().text_sm();
+                        ui.radio(image_zoom, 0u8, "适应宽度");
+                        ui.radio(image_zoom, 1u8, "原始 1:1");
+                        ui.radio(image_zoom, 2u8, "200%");
+                        ui.radio(image_zoom, 3u8, "50%");
+                    });
+                }
                 ui.scroll().both_axes().w_fill().h(Sizing::Grow(1.0)).bg(panel_bg).scrollbar(Scrollbar::Auto).children(|ui| {
                     match *res_tab {
                         0 => Self::detail_text(ui, &r.res_headers, wrap),
                         1 => {
                             let text = Self::body_or_placeholder(&r.res_body, r.binary, "<响应体为空>");
-                            Self::detail_text(ui, &text, wrap);
+                            Self::detail_body_text(ui, &text, wrap, body_ready);
                         }
                         2 => {
                             let text = if r.binary {
@@ -952,7 +1006,7 @@ impl MitmApp {
                             } else {
                                 r.res_decompressed_body.clone()
                             };
-                            Self::detail_text(ui, &text, wrap);
+                            Self::detail_body_text(ui, &text, wrap, body_ready);
                         }
                         3 => {
                             let text = if r.res_json.is_empty() {
@@ -960,11 +1014,27 @@ impl MitmApp {
                             } else {
                                 r.res_json.clone()
                             };
-                            Self::detail_text(ui, &text, wrap);
+                            Self::detail_body_text(ui, &text, wrap, body_ready);
                         }
                         _ => {
                             if let Some(bitmap) = image {
-                                ui.image(bitmap).alt("响应图片预览").w(Sizing::FILL);
+                                let (iw, ih) = bitmap.size();
+                                // 按模式算等比尺寸，避免只拉伸水平方向导致变形。
+                                let (dw, dh) = match *image_zoom {
+                                    // 适应宽度：等比缩放到卡片可用宽度，高度按比例
+                                    0 => {
+                                        let avail = (window_w * (1.0 - ratio) - 56.0).max(80.0);
+                                        let scale = avail / iw as f32;
+                                        (avail, ih as f32 * scale)
+                                    }
+                                    // 原始 1:1：像素原尺寸
+                                    1 => (iw as f32, ih as f32),
+                                    // 200%
+                                    2 => (iw as f32 * 2.0, ih as f32 * 2.0),
+                                    // 50%
+                                    _ => (iw as f32 * 0.5, ih as f32 * 0.5),
+                                };
+                                ui.image(bitmap).alt("响应图片预览").size(dw, dh);
                             } else if r.mime.starts_with("image/") {
                                 ui.text("<图片无法解码或超过预览上限>").muted().text_sm();
                             } else {

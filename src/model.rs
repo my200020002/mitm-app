@@ -244,6 +244,13 @@ pub struct UiConfig {
     /// 点 X 关闭时最小化到系统托盘（false 则直接退出程序）
     #[serde(default = "default_close_to_tray")]
     pub close_to_tray: bool,
+    /// ImageView 缩放模式：0=适应宽度 1=原始1:1 2=放大200% 3=缩小50%
+    #[serde(default = "default_image_zoom")]
+    pub image_zoom: u8,
+}
+
+fn default_image_zoom() -> u8 {
+    0
 }
 
 /// 窗口状态持久化：位置、大小、最大化。存到独立的 window-state.json。
@@ -307,6 +314,7 @@ impl Default for UiConfig {
             req_res_ratio: default_req_res_ratio(),
             text_wrap: default_text_wrap(),
             close_to_tray: default_close_to_tray(),
+            image_zoom: default_image_zoom(),
         }
     }
 }

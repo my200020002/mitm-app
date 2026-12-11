@@ -28,7 +28,8 @@
     "detail_height": 300.0,
     "req_res_ratio": 0.5,
     "text_wrap": true,
-    "close_to_tray": false
+    "close_to_tray": false,
+    "image_zoom": 0
   },
   "rules": [
     {
