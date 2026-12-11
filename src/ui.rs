@@ -1553,10 +1553,101 @@ impl MitmApp {
         }
     }
 
-    fn settings_dialog(&mut self, ui: &mut Ui<'_>) {
-        if !ui.is_dialog_open("settings") {
+    // ---------- 文件名模板占位符示例 ----------
+    fn name_help_dialog(&mut self, ui: &mut Ui<'_>) {
+        if !ui.is_dialog_open("name_help") {
             return;
         }
+        let t = ui.theme();
+        let idx = self.editing_rule;
+        let template = idx
+            .and_then(|i| self.drafts.get(i))
+            .map(|d| d.rule.save.name_template.clone())
+            .unwrap_or_default();
+        let sample = util::sample_name_vars();
+        let preview = util::expand_name(&template, &sample);
+        let preview = util::sanitize_file_name(&preview, 180);
+
+        let mut insert: Option<String> = None;
+        let mut close = false;
+
+        ui.dialog("name_help").title("文件名模板 · 占位符").children(|ui| {
+            ui.column().w_fill().gap(6).py(4).children(|ui| {
+                ui.text("模板是命名规则，不是最终文件名。保存时按占位符展开，再经过非法字符清洗与重名处理。")
+                    .muted()
+                    .text_sm();
+                ui.text("原始文件名写作").text_sm();
+                ui.text("<filename>.<ext>").mono().text_sm().text_color(t.accent);
+
+                // 当前模板的实时示例（用固定示例值展开，保持每组一致）
+                ui.card().w_fill().px(12).py(10).children(|ui| {
+                    ui.text("当前模板").muted().text_sm();
+                    ui.text(&template).mono().selectable();
+                    ui.text("展开示例").muted().text_sm();
+                    ui.text(&preview)
+                        .mono()
+                        .selectable()
+                        .text_color(t.accent);
+                });
+
+                ui.text("点「插入」把占位符追加到模板末尾；占位符在保存时替换为真实值。")
+                    .muted()
+                    .text_sm();
+
+                ui.scroll()
+                    .h(300.0)
+                    .w_fill()
+                    .scrollbar(Scrollbar::Auto)
+                    .scrollbar_gutter()
+                    .children(|ui| {
+                        let mut last_group = "";
+                        for p in util::PLACEHOLDERS {
+                            if p.group != last_group {
+                                last_group = p.group;
+                                ui.text(p.group).font_semibold().text_sm();
+                            }
+                            ui.column().w_fill().gap(2).children(|ui| {
+                                ui.row().w_fill().gap(8).children(|ui| {
+                                    ui.text(format!("<{}>", p.token))
+                                        .mono()
+                                        .w(110)
+                                        .text_color(t.accent);
+                                    ui.text(p.meaning).text_sm().w_fill();
+                                    if ui.button("插入").small().clicked() {
+                                        insert = Some(format!("<{}>", p.token));
+                                    }
+                                });
+                                ui.row().w_fill().gap(6).children(|ui| {
+                                    ui.text("").w(110);
+                                    ui.text("示例").muted().text_sm();
+                                    ui.text(p.example).mono().muted().text_sm().selectable();
+                                });
+                            });
+                        }
+                    });
+
+                ui.row().w_fill().gap(8).py(6).children(|ui| {
+                    ui.spacer();
+                    if ui.button("关闭").clicked() {
+                        close = true;
+                    }
+                });
+            });
+        });
+
+        if let (Some(token), Some(i)) = (insert, self.editing_rule) {
+            if let Some(d) = self.drafts.get_mut(i) {
+                if !d.rule.save.name_template.ends_with(token.as_str()) {
+                    d.rule.save.name_template.push_str(&token);
+                }
+            }
+        }
+        if close {
+            ui.close_dialog("name_help");
+        }
+    }
+
+    fn settings_dialog(&mut self, ui: &mut Ui<'_>) {
         let ca_dir_now = self.proxy_draft.ca_dir.clone();
         let ca_result_now = self.ca_verify_result.clone();
         let mut verify_result: Option<String> = None;
@@ -1794,8 +1885,20 @@ fn rule_fields(ui: &mut Ui<'_>, d: &mut RuleDraft) {
         ui.checkbox(&mut d.rule.save.subdir_from_url_parent, "上层路径作文件夹");
         ui.checkbox(&mut d.rule.save.subdir_from_host, "Host 作文件夹");
     });
+    // 文件名模板：占位符由「示例」弹窗集中展示，展开后仍走清洗与重名流程。
+    let mut show_name_help = false;
+    ui.row().w_fill().gap(8).children(|ui| {
+        ui.text("文件名").w(56);
+        ui.text_input(&mut d.rule.save.name_template)
+            .placeholder("<filename>.<ext>");
+        if ui.button("示例").small().clicked() {
+            show_name_help = true;
+        }
+    });
+    if show_name_help {
+        ui.open_dialog("name_help");
+    }
     ui.row().w_fill().gap(12).children(|ui| {
-        ui.checkbox(&mut d.rule.save.original_name, "原始文件名");
         ui.checkbox(&mut d.rule.save.sanitize_dir, "清洗文件夹名");
         ui.checkbox(&mut d.rule.save.sanitize_file, "清洗文件名");
     });
@@ -1938,6 +2041,7 @@ impl App for MitmApp {
         ui.request_repaint_after(std::time::Duration::from_millis(500));
         self.settings_dialog(ui);
         self.detail_settings_dialog(ui);
+        self.name_help_dialog(ui);
         self.start_error_dialog(ui);
     }
 }

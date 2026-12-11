@@ -1,6 +1,7 @@
-//! 无业务状态的小工具：路径清洗、URL 解析、扩展名推断、时间显示。
+//! 无业务状态的小工具：路径清洗、URL 解析、扩展名推断、时间显示、文件名模板展开。
 
-use chrono::Local;
+use chrono::{Datelike, Local, Timelike};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 /// 当前本地时间，用于界面上的时间戳。
 pub fn now_str() -> String {
@@ -274,3 +275,299 @@ pub fn fnv1a64(s: &str) -> u64 {
     h
 }
 
+// ---------- 文件名模板 ----------
+
+/// 保存顺序号：进程内每次落盘自增，从 1 开始。`<seq>`。
+static SAVE_SEQ: AtomicU64 = AtomicU64::new(0);
+pub fn next_save_seq() -> u64 {
+    SAVE_SEQ.fetch_add(1, Ordering::Relaxed) + 1
+}
+
+/// 雪花唯一值：时间戳(ms) << 12 | 12 位序列号，进程内单调不重复。`<snowflake>`。
+static SNOWFLAKE_LAST: AtomicU64 = AtomicU64::new(0);
+const SNOWFLAKE_EPOCH_MS: u64 = 1_700_000_000_000;
+pub fn snowflake() -> u64 {
+    const SEQ_MASK: u64 = (1 << 12) - 1;
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0);
+    let ts = now_ms.saturating_sub(SNOWFLAKE_EPOCH_MS);
+    let mut cur = SNOWFLAKE_LAST.load(Ordering::Relaxed);
+    loop {
+        let cur_ts = cur >> 12;
+        let seq = (cur & SEQ_MASK) + 1;
+        let next = if ts > cur_ts || seq > SEQ_MASK {
+            (ts.max(cur_ts + 1)) << 12
+        } else {
+            (cur & !SEQ_MASK) | seq
+        };
+        match SNOWFLAKE_LAST.compare_exchange_weak(
+            cur,
+            next,
+            Ordering::SeqCst,
+            Ordering::Relaxed,
+        ) {
+            Ok(_) => return next,
+            Err(actual) => cur = actual,
+        }
+    }
+}
+
+/// 一个占位符的说明，供 UI 的示例弹窗直接展示。
+pub struct PlaceholderInfo {
+    /// 不含尖括号的 token，例如 "filename" → `<filename>`
+    pub token: &'static str,
+    /// 分组名：时间 / 流量 / 资源 / 唯一值
+    pub group: &'static str,
+    /// 一句话含义
+    pub meaning: &'static str,
+    /// 示例值
+    pub example: &'static str,
+}
+
+/// 全部占位符。模板里写 `<token>`，展开时替换为真实值。
+pub const PLACEHOLDERS: &[PlaceholderInfo] = &[
+    // 资源
+    PlaceholderInfo { token: "filename", group: "资源", meaning: "URL 原始文件名（不含扩展名）", example: "banner_01" },
+    PlaceholderInfo { token: "ext", group: "资源", meaning: "自动识别的扩展名（不含点）", example: "webp" },
+    PlaceholderInfo { token: "host", group: "资源", meaning: "请求主机名", example: "img.example.com" },
+    PlaceholderInfo { token: "method", group: "资源", meaning: "请求方法", example: "GET" },
+    PlaceholderInfo { token: "status", group: "资源", meaning: "响应状态码", example: "200" },
+    PlaceholderInfo { token: "size", group: "资源", meaning: "响应体字节数", example: "15420" },
+    // 时间
+    PlaceholderInfo { token: "year", group: "时间", meaning: "四位年份", example: "2026" },
+    PlaceholderInfo { token: "month", group: "时间", meaning: "两位月份", example: "12" },
+    PlaceholderInfo { token: "day", group: "时间", meaning: "两位日期", example: "11" },
+    PlaceholderInfo { token: "hour", group: "时间", meaning: "两位小时（24 小时制）", example: "16" },
+    PlaceholderInfo { token: "minute", group: "时间", meaning: "两位分钟", example: "39" },
+    PlaceholderInfo { token: "second", group: "时间", meaning: "两位秒", example: "55" },
+    PlaceholderInfo { token: "millis", group: "时间", meaning: "三位毫秒", example: "042" },
+    PlaceholderInfo { token: "date", group: "时间", meaning: "紧凑日期 YYYYMMDD", example: "20261211" },
+    PlaceholderInfo { token: "time", group: "时间", meaning: "紧凑时间 HHMMSS", example: "163955" },
+    PlaceholderInfo { token: "datetime", group: "时间", meaning: "紧凑日期时间 YYYYMMDD_HHMMSS", example: "20261211_163955" },
+    // 流量
+    PlaceholderInfo { token: "seq", group: "流量", meaning: "保存顺序号（默认 6 位补零），每次落盘自增", example: "000037" },
+    PlaceholderInfo { token: "seq6", group: "流量", meaning: "6 位补零顺序号（显式写法，等价 <seq>）", example: "000037" },
+    PlaceholderInfo { token: "seq8", group: "流量", meaning: "8 位补零顺序号，<seqN> 支持 1..=99 位", example: "00000037" },
+    PlaceholderInfo { token: "seq99", group: "流量", meaning: "上限示例：99 位补零顺序号（N 最大 99）", example: "000…0037" },
+    PlaceholderInfo { token: "id", group: "流量", meaning: "流量表中的 id 号（引擎唯一值）", example: "9182736450" },
+    // 唯一值
+    PlaceholderInfo { token: "snowflake", group: "唯一值", meaning: "雪花唯一值，进程内单调不重复", example: "268120145637248" },
+    PlaceholderInfo { token: "hash", group: "唯一值", meaning: "URI 的 16 位十六进制哈希", example: "9f3c2a1b7e4d6085" },
+    PlaceholderInfo { token: "uuid", group: "唯一值", meaning: "32 位十六进制唯一值", example: "c81e728d9d4c2f63" },
+];
+
+/// 模板展开所需的全部上下文。由 save_image 组装，UI 示例弹窗用 sample() 造同样结构。
+pub struct NameVars<'a> {
+    pub filename: &'a str,
+    pub ext: &'a str,
+    pub host: &'a str,
+    pub method: &'a str,
+    pub status: u16,
+    pub size: u64,
+    pub seq: u64,
+    pub id: u64,
+    pub hash: u64,
+    pub unique: u64,
+    pub snowflake: u64,
+    pub now: chrono::DateTime<Local>,
+}
+
+impl<'a> NameVars<'a> {
+    /// 构造真实落盘上下文；seq / snowflake / now 在调用处生成后传入。
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        filename: &'a str,
+        ext: &'a str,
+        host: &'a str,
+        method: &'a str,
+        status: u16,
+        size: u64,
+        seq: u64,
+        id: u64,
+        hash: u64,
+        unique: u64,
+        snowflake: u64,
+        now: chrono::DateTime<Local>,
+    ) -> Self {
+        Self { filename, ext, host, method, status, size, seq, id, hash, unique, snowflake, now }
+    }
+
+    /// 单个 token 的替换值。未知 token 返回 None（保留原文，随后走非法字符清洗）。
+    fn value(&self, token: &str) -> Option<String> {
+        // <seqN>：N 为补零位数，范围 1..=99；<seq>（无数字）等价 <seq6>。
+        if let Some(width_text) = token.strip_prefix("seq") {
+            let width = if width_text.is_empty() {
+                Some(6usize)
+            } else if width_text.len() <= 2 && width_text.bytes().all(|b| b.is_ascii_digit()) {
+                width_text.parse::<usize>().ok().filter(|&n| (1..=99).contains(&n))
+            } else {
+                None
+            };
+            return width.map(|w| format!("{:0width$}", self.seq, width = w));
+        }
+        let t = self.now;
+        let v = match token {
+            "filename" => self.filename.to_owned(),
+            "ext" => self.ext.to_owned(),
+            "host" => self.host.to_owned(),
+            "method" => self.method.to_owned(),
+            "status" => self.status.to_string(),
+            "size" => self.size.to_string(),
+            "year" => format!("{:04}", t.year()),
+            "month" => format!("{:02}", t.month()),
+            "day" => format!("{:02}", t.day()),
+            "hour" => format!("{:02}", t.hour()),
+            "minute" => format!("{:02}", t.minute()),
+            "second" => format!("{:02}", t.second()),
+            "millis" => format!("{:03}", t.timestamp_subsec_millis()),
+            "date" => t.format("%Y%m%d").to_string(),
+            "time" => t.format("%H%M%S").to_string(),
+            "datetime" => t.format("%Y%m%d_%H%M%S").to_string(),
+            "id" => self.id.to_string(),
+            "snowflake" => self.snowflake.to_string(),
+            "hash" => format!("{:016x}", self.hash),
+            "uuid" => format!("{:016x}{:016x}", self.unique, self.snowflake),
+            _ => return None,
+        };
+        Some(v)
+    }
+}
+
+/// 把模板里的 `<token>` 依次替换为真实值。
+///
+/// - 未知占位符原样保留（随后会被 sanitize_file_name 把尖括号换成 `_`，用户能看出来写错了）。
+/// - 模板为空时回退到 `<filename>.<ext>`，即旧版「原始文件名」的行为。
+pub fn expand_name(template: &str, vars: &NameVars<'_>) -> String {
+    let t = if template.trim().is_empty() {
+        "<filename>.<ext>"
+    } else {
+        template
+    };
+    let mut out = String::with_capacity(t.len() + 32);
+    let mut rest = t;
+    while let Some(open) = rest.find('<') {
+        out.push_str(&rest[..open]);
+        let after = &rest[open + 1..];
+        let Some(close) = after.find('>') else {
+            // 没有闭合的 <，剩余部分原样保留
+            out.push('<');
+            out.push_str(after);
+            return out;
+        };
+        let token = &after[..close];
+        match vars.value(token) {
+            Some(v) => out.push_str(&v),
+            None => {
+                out.push('<');
+                out.push_str(token);
+                out.push('>');
+            }
+        }
+        rest = &after[close + 1..];
+    }
+    out.push_str(rest);
+    out
+}
+
+/// 示例弹窗用的固定上下文，保证示例值与 PLACEHOLDERS 中的 example 一致。
+pub fn sample_name_vars<'a>() -> NameVars<'a> {
+    // 固定时间 2026-12-11 16:39:55.123，与上面 PLACEHOLDERS 的 example 对齐。
+    let now = chrono::TimeZone::with_ymd_and_hms(&Local, 2026, 12, 11, 16, 39, 55)
+        .single()
+        .and_then(|dt| {
+            chrono::Timelike::with_nanosecond(&dt, 123_000_000)
+        })
+        .unwrap_or_else(Local::now);
+    NameVars {
+        filename: "banner_01",
+        ext: "webp",
+        host: "img.example.com",
+        method: "GET",
+        status: 200,
+        size: 15420,
+        seq: 37,
+        id: 9_182_736_450,
+        hash: 0x9f3c2a1b7e4d6085,
+        unique: 0xc81e728d9d4c2f63,
+        snowflake: 268_120_145_637_248,
+        now,
+    }
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn vars<'a>() -> NameVars<'a> {
+        sample_name_vars()
+    }
+
+    #[test]
+    fn expand_basic_tokens() {
+        let v = vars();
+        assert_eq!(expand_name("<filename>.<ext>", &v), "banner_01.webp");
+        assert_eq!(expand_name("<year>-<month>-<day>", &v), "2026-12-11");
+        assert_eq!(
+            expand_name("<hour><minute><second>.<millis>", &v),
+            "163955.123"
+        );
+        // 示例里的日期/时间是固定的占位符展示文本，真实值来自 now
+        assert_eq!(
+            expand_name("<date>_<time>", &v),
+            format!("{}_{}", v.now.format("%Y%m%d"), v.now.format("%H%M%S"))
+        );
+    }
+
+    #[test]
+    fn expand_flow_and_unique_tokens() {
+        let v = vars();
+        assert_eq!(expand_name("<seq>_<id>", &v), "000037_9182736450");
+        assert_eq!(expand_name("<snowflake>", &v), "268120145637248");
+        assert_eq!(expand_name("<hash>", &v), "9f3c2a1b7e4d6085");
+        assert_eq!(
+            expand_name("<uuid>", &v),
+            format!("{:016x}{:016x}", 0xc81e728d9d4c2f63u64, 268_120_145_637_248u64)
+        );
+    }
+
+    #[test]
+    fn expand_seq_width_variants() {
+        let v = vars();
+        // 无数字默认 6 位，与 <seq6> 等价
+        assert_eq!(expand_name("<seq>", &v), "000037");
+        assert_eq!(expand_name("<seq6>", &v), "000037");
+        assert_eq!(expand_name("<seq8>", &v), "00000037");
+        assert_eq!(expand_name("<seq1>", &v), "37");
+        // 上限 99 位：长度正确，尾部是原序号
+        let s99 = expand_name("<seq99>", &v);
+        assert_eq!(s99.len(), 99);
+        assert!(s99.ends_with("37"));
+        assert_eq!(&s99[..97], "0".repeat(97));
+        // 超出范围 / 非法写法按未知占位符原样保留
+        assert_eq!(expand_name("<seq0>", &v), "<seq0>");
+        assert_eq!(expand_name("<seq100>", &v), "<seq100>");
+        assert_eq!(expand_name("<seqabc>", &v), "<seqabc>");
+    }
+
+    #[test]
+    fn expand_unknown_and_empty() {
+        let v = vars();
+        // 未知占位符原样保留，随后交给 sanitize_file_name 清洗
+        assert_eq!(expand_name("<unknown>-<filename>", &v), "<unknown>-banner_01");
+        // 空模板回退到 `<filename>.<ext>`
+        assert_eq!(expand_name("   ", &v), "banner_01.webp");
+        // 未闭合的尖括号原样保留
+        assert_eq!(expand_name("abc <filename", &v), "abc <filename");
+    }
+
+    #[test]
+    fn expand_then_sanitize() {
+        let v = vars();
+        let expanded = expand_name("<filename>:<ext>", &v);
+        let cleaned = sanitize_file_name(&expanded, 180);
+        assert_eq!(cleaned, "banner_01_webp");
+    }
+}

@@ -71,7 +71,7 @@ pub fn run() {
             dir: saved.to_string_lossy().into_owned(),
             subdir_from_url_parent: true,
             subdir_from_host: false,
-            original_name: true,
+            name_template: "<filename>.<ext>".into(),
             sanitize_dir: true,
             sanitize_file: true,
             on_exists: crate::model::OnExists::Rename,

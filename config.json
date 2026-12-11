@@ -46,7 +46,7 @@
         "dir": "saved",
         "subdir_from_url_parent": true,
         "subdir_from_host": false,
-        "original_name": true,
+        "name_template": "<filename>.<ext>",
         "sanitize_dir": true,
         "sanitize_file": true,
         "on_exists": "Rename",

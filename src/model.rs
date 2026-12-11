@@ -57,14 +57,16 @@ pub struct RuleMatch {
 
 /// 一条规则的保存设置。
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct SaveConfig {
     pub dir: String,
     /// 以上一层路径（URL 路径的父段）作为子文件夹名
     pub subdir_from_url_parent: bool,
     /// 以 host 作为子文件夹名
     pub subdir_from_host: bool,
-    /// true = 使用 URL 原始文件名；false = 自动生成 img_<hash>.<ext>
-    pub original_name: bool,
+    /// 文件名模板；占位符见 util::PLACEHOLDERS，例如 `<filename>.<ext>`。
+    /// 展开结果仍要走非法字符清洗与重名处理，模板本身只是命名规则。
+    pub name_template: String,
     /// 清理文件夹名中的非法字符
     pub sanitize_dir: bool,
     /// 清理文件名中的非法字符
@@ -80,7 +82,7 @@ impl Default for SaveConfig {
             dir: String::from("saved"),
             subdir_from_url_parent: true,
             subdir_from_host: false,
-            original_name: true,
+            name_template: String::from("<filename>.<ext>"),
             sanitize_dir: true,
             sanitize_file: true,
             on_exists: OnExists::Rename,

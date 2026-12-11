@@ -38,6 +38,31 @@ fn migrate_window_state(cfg: &mut AppConfig) {
     let _ = std::fs::remove_file(&old);
 }
 
+/// 一次性迁移：旧版每条规则的 save.original_name(bool)。
+/// true → `<filename>.<ext>`（原行为）；false → `img_<hash>.<ext>`。
+fn migrate_name_template(cfg: &mut AppConfig, text: &str) {
+    let Ok(root) = serde_json::from_str::<serde_json::Value>(text) else {
+        return;
+    };
+    let Some(rules) = root.get("rules").and_then(|v| v.as_array()) else {
+        return;
+    };
+    for (rule, rv) in cfg.rules.iter_mut().zip(rules.iter()) {
+        let Some(orig) = rv
+            .get("save")
+            .and_then(|s| s.get("original_name"))
+            .and_then(|v| v.as_bool())
+        else {
+            continue;
+        };
+        if orig {
+            rule.save.name_template = String::from("<filename>.<ext>");
+        } else {
+            rule.save.name_template = String::from("img_<hash>.<ext>");
+        }
+    }
+}
+
 pub fn load_config() -> AppConfig {
     let path = config_path();
     if !path.exists() {
@@ -49,6 +74,7 @@ pub fn load_config() -> AppConfig {
         Ok(text) => match serde_json::from_str(&text) {
             Ok(mut cfg) => {
                 migrate_window_state(&mut cfg);
+                migrate_name_template(&mut cfg, &text);
                 cfg
             }
             Err(e) => {
@@ -94,4 +120,39 @@ fn atomic_write(path: &Path, data: &[u8]) -> std::io::Result<()> {
     let tmp = path.with_extension("json.tmp");
     std::fs::write(&tmp, data)?;
     std::fs::rename(&tmp, path)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::{AppConfig, Rule};
+
+    #[test]
+    fn migrate_legacy_original_name() {
+        let old = r#"{
+            "rules": [
+                { "save": { "original_name": true } },
+                { "save": { "original_name": false } }
+            ]
+        }"#;
+        let mut cfg = AppConfig {
+            rules: vec![Rule::default(), Rule::default()],
+            ..AppConfig::default()
+        };
+        migrate_name_template(&mut cfg, old);
+        assert_eq!(cfg.rules[0].save.name_template, "<filename>.<ext>");
+        assert_eq!(cfg.rules[1].save.name_template, "img_<hash>.<ext>");
+    }
+
+    #[test]
+    fn migrate_ignores_new_schema() {
+        let now = r#"{ "rules": [ { "save": { "name_template": "<year>/<filename>.<ext>" } } ] }"#;
+        let mut cfg = AppConfig {
+            rules: vec![Rule::default()],
+            ..AppConfig::default()
+        };
+        cfg.rules[0].save.name_template = "<year>/<filename>.<ext>".into();
+        migrate_name_template(&mut cfg, now);
+        assert_eq!(cfg.rules[0].save.name_template, "<year>/<filename>.<ext>");
+    }
 }

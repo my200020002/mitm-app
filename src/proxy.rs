@@ -416,7 +416,7 @@ fn handle_complete(
         id,
         seq: 0, // 界面在 drain 事件时分配循环序号
         time: util::now_str_ms(),
-        method,
+        method: method.clone(),
         host: host.clone(),
         path,
         status,
@@ -462,7 +462,7 @@ fn handle_complete(
         }
 
         // 命中：存图
-        match save_image(id, &host, &uri, res, &ctype, rule, cfg) {
+        match save_image(id, &host, &uri, &method, status, res, &ctype, rule, cfg) {
             Ok(saved_path) => {
                 row.rule = rule.name.clone();
                 row.saved = true;
@@ -538,10 +538,13 @@ fn rule_matches(rule: &Rule, host: &str, uri: &str) -> bool {
 }
 
 /// 把一条图片响应写到磁盘，返回相对/绝对路径字符串。
+#[allow(clippy::too_many_arguments)]
 fn save_image(
     id: u64,
     host: &str,
     uri: &str,
+    method: &str,
+    status: u16,
     res: &ProxiedResponse,
     ctype: &str,
     rule: &Rule,
@@ -583,25 +586,43 @@ fn save_image(
         .or_else(|| util::ext_from_magic(res.body()))
         .unwrap_or_else(|| "img".to_owned());
 
-    // 文件名
-    let base = if s.original_name {
-        let last = util::last_segment(util::path_only(uri));
-        let stem = last.rsplit_once('.').map_or(last.as_str(), |(a, _)| a);
-        let stem = if stem.is_empty() {
-            format!("img_{:016x}", util::fnv1a64(uri))
-        } else {
-            stem.to_owned()
-        };
-        if s.sanitize_file {
-            util::sanitize_file_name(&stem, 120)
-        } else {
-            stem
-        }
+    // `<filename>`：URL 原始文件名（不含扩展名）；路径末段为空时退回哈希。
+    let last = util::last_segment(util::path_only(uri));
+    let raw_stem = last.rsplit_once('.').map_or(last.as_str(), |(a, _)| a);
+    let stem = if raw_stem.is_empty() {
+        format!("img_{:016x}", util::fnv1a64(uri))
     } else {
-        format!("img_{:016x}", util::fnv1a64(&format!("{id}:{uri}")))
+        raw_stem.to_owned()
     };
 
-    let mut target = dir.join(format!("{base}.{ext}"));
+    // 模板展开 → 非法字符清洗 → 重名处理。清洗与重名流程对模板同样生效。
+    let vars = util::NameVars::new(
+        &stem,
+        &ext,
+        host,
+        method,
+        status,
+        res.body().len() as u64,
+        util::next_save_seq(),
+        id,
+        util::fnv1a64(uri),
+        util::fnv1a64(&format!("{id}:{uri}")),
+        util::snowflake(),
+        chrono::Local::now(),
+    );
+    let expanded = util::expand_name(&s.name_template, &vars);
+    let base = if s.sanitize_file {
+        util::sanitize_file_name(&expanded, 180)
+    } else {
+        expanded
+    };
+    let base = if base.trim().is_empty() {
+        format!("img_{:016x}", util::fnv1a64(uri))
+    } else {
+        base
+    };
+
+    let mut target = dir.join(&base);
     match s.on_exists {
         crate::model::OnExists::Overwrite => {}
         crate::model::OnExists::Skip => {
@@ -611,9 +632,14 @@ fn save_image(
         }
         crate::model::OnExists::Rename => {
             if target.exists() {
+                // base 是模板展开后的完整文件名（可能含扩展名），后缀插在最后一个点之前。
+                let (stem, tail) = match base.rsplit_once('.') {
+                    Some((a, b)) if !a.is_empty() && !b.is_empty() => (a, format!(".{b}")),
+                    _ => (base.as_str(), String::new()),
+                };
                 let mut n = 1u32;
                 loop {
-                    let candidate = dir.join(format!("{base}_{n}.{ext}"));
+                    let candidate = dir.join(format!("{stem}_{n}{tail}"));
                     if !candidate.exists() {
                         target = candidate;
                         break;
