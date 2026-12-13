@@ -692,7 +692,6 @@ impl MitmApp {
             TableColumn::new("存").w(30).sortable(),
         ];
 
-        let selected_row_now = self.selected_row;
         let mut table_hit: Option<usize> = None;
         let mut activated_row: Option<usize> = None;
         let mut open_detail_settings = false;
@@ -733,22 +732,34 @@ impl MitmApp {
                     .sort(&mut self.flow_sort)
                     .show(|row, i| {
                         let r = &rows[i];
-                        let bg = if find.highlighted(r) {
-                            t.background.mix(find.color, 0.35)
-                        } else if Some(i) == selected_row_now {
-                            t.background.mix(t.accent, 0.12)
+                        // 只对查询命中行垫底色；其它行保持透明，让 table 自身的
+                        // hover / 选中高亮正常透出，不破坏交互反馈。
+                        let tint = if find.highlighted(r) {
+                            Some(t.background.mix(find.color, 0.35))
                         } else {
-                            t.background
+                            None
                         };
-                        row.cell(|ui| {
-                            ui.row().w_fill().bg(bg).children(|ui| {
-                                ui.text(r.seq).tabular_nums(true);
+                        // 整行着色：table 只暴露逐格渲染，没有自定义整行背景的 API，
+                        // 因此每一格都垫一层同样底色的 row，合起来就是整行统一着色。
+                        // end=true 的格子额外 justify_end()，保留「大小」列的右对齐。
+                        let paint = |row: &mut cpui::TableRow<'_, '_>, end: bool, f: &mut dyn FnMut(&mut Ui<'_>)| {
+                            row.cell(|ui| {
+                                let mut line = ui.row().w_fill();
+                                if let Some(bg) = tint {
+                                    line = line.bg(bg);
+                                }
+                                if end {
+                                    line.justify_end().children(|ui| f(ui));
+                                } else {
+                                    line.children(|ui| f(ui));
+                                }
                             });
-                        });
-                        row.text(&r.time).muted().text_sm();
-                        row.text(&r.method).font_semibold();
-                        row.text(&r.host);
-                        row.text(&r.path).truncate();
+                        };
+                        paint(row, false, &mut |ui| { ui.text(r.seq).tabular_nums(true); });
+                        paint(row, false, &mut |ui| { ui.text(&r.time).muted().text_sm(); });
+                        paint(row, false, &mut |ui| { ui.text(&r.method).font_semibold(); });
+                        paint(row, false, &mut |ui| { ui.text(&r.host); });
+                        paint(row, false, &mut |ui| { ui.text(&r.path).truncate(); });
                         let status_color = if (200..300).contains(&r.status) {
                             t.success
                         } else if (300..400).contains(&r.status) {
@@ -758,11 +769,11 @@ impl MitmApp {
                         } else {
                             t.danger
                         };
-                        row.text(r.status).font_semibold().text_color(status_color);
-                        row.text(&r.mime).muted().text_sm();
-                        row.text(util::format_size(r.size)).muted().text_sm();
-                        row.text(&r.rule).muted().text_sm();
-                        row.cell(|ui| {
+                        paint(row, false, &mut |ui| { ui.text(r.status).font_semibold().text_color(status_color); });
+                        paint(row, false, &mut |ui| { ui.text(&r.mime).muted().text_sm(); });
+                        paint(row, true, &mut |ui| { ui.text(util::format_size(r.size)).muted().text_sm(); });
+                        paint(row, false, &mut |ui| { ui.text(&r.rule).muted().text_sm(); });
+                        paint(row, false, &mut |ui| {
                             if r.saved {
                                 ui.text("✓").text_color(t.accent);
                             } else {
