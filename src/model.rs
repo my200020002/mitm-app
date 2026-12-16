@@ -364,6 +364,9 @@ pub struct FlowRow {
     pub seq: i32,
     pub time: String,
     pub method: String,
+    /// 完整请求 URL（含 scheme/authority/query），供右键复制使用
+    #[serde(default)]
+    pub url: String,
     pub host: String,
     pub path: String,
     pub status: u16,

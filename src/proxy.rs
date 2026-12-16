@@ -417,6 +417,7 @@ fn handle_complete(
         seq: 0, // 界面在 drain 事件时分配循环序号
         time: util::now_str_ms(),
         method: method.clone(),
+        url: uri.clone(),
         host: host.clone(),
         path,
         status,

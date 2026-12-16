@@ -601,6 +601,90 @@ impl MitmApp {
             });
     }
 
+    /// 流量表右键菜单：把选中行的 URL / 请求 / 响应以多种形式复制到剪贴板。
+    /// 在 `.first()` 闭包结束后调用，传入 table 的 Response 作为菜单锚点。
+    fn flow_context_menu(&mut self, ui: &mut Ui<'_>, table: &cpui::Response) {
+        let Some(id) = self.selected_id else { return; };
+        let Some(r) = self.flows.iter().find(|x| x.id == id).cloned() else {
+            return;
+        };
+
+        // 完整 URL：新数据用保存的 url（含 query），旧数据回退到 host+path。
+        let url = if r.url.is_empty() {
+            format!("https://{}{}", r.host, r.path)
+        } else {
+            r.url.clone()
+        };
+        // 原文：请求行/状态行 + 头 + 空行 + 体。headers_text 每行已带 \n。
+        let req_raw = format!("{} {} HTTP/1.1\n{}\n{}", r.method, url, r.req_headers, r.req_body);
+        let res_raw = format!("HTTP/1.1 {}\n{}\n{}", r.status, r.res_headers, r.res_body);
+        let everything = format!("{}\n{}\n{}", req_raw, "- - - - - - - - - - - -", res_raw);
+        let summary = format!(
+            "#{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
+            r.seq, r.time, r.method, r.host, r.path, r.status, r.mime,
+            util::format_size(r.size), r.rule
+        );
+
+        ui.context_menu(table).children(|ui| {
+            ui.menu_label("定位");
+            if ui.menu_item("复制 URL").icon(IconName::Globe).clicked() {
+                ui.copy_text(&url);
+            }
+            if ui.menu_item("复制 Host").icon(IconName::Globe).clicked() {
+                ui.copy_text(&r.host);
+            }
+            if ui.menu_item("复制 路径").icon(IconName::Link).clicked() {
+                ui.copy_text(&r.path);
+            }
+
+            ui.menu_separator();
+            ui.menu_label("Request");
+            if ui.menu_item("复制 请求头").icon(IconName::Clipboard).clicked() {
+                ui.copy_text(&r.req_headers);
+            }
+            if ui.menu_item("复制 请求体").icon(IconName::Clipboard).clicked() {
+                ui.copy_text(&r.req_body);
+            }
+            if ui.menu_item("复制 请求原文 (Raw)").icon(IconName::Code).clicked() {
+                ui.copy_text(&req_raw);
+            }
+
+            ui.menu_separator();
+            ui.menu_label("Response");
+            if ui.menu_item("复制 响应头").icon(IconName::Clipboard).clicked() {
+                ui.copy_text(&r.res_headers);
+            }
+            if ui.menu_item("复制 响应体").icon(IconName::Clipboard).clicked() {
+                ui.copy_text(&r.res_body);
+            }
+            if ui.menu_item("复制 解压后响应体")
+                .icon(IconName::ClipboardCheck)
+                .disabled(r.res_decompressed_body.is_empty())
+                .clicked()
+            {
+                ui.copy_text(&r.res_decompressed_body);
+            }
+            if ui.menu_item("复制 格式化 JSON")
+                .icon(IconName::Braces)
+                .disabled(r.res_json.is_empty())
+                .clicked()
+            {
+                ui.copy_text(&r.res_json);
+            }
+            if ui.menu_item("复制 响应原文 (Raw)").icon(IconName::Code).clicked() {
+                ui.copy_text(&res_raw);
+            }
+
+            ui.menu_separator();
+            if ui.menu_item("复制 整行摘要").icon(IconName::List).clicked() {
+                ui.copy_text(&summary);
+            }
+            if ui.menu_item("复制 全部 (请求+响应)").icon(IconName::Copy).clicked() {
+                ui.copy_text(&everything);
+            }
+        });
+    }
+
     // ---------- 流量页 ----------
     fn traffic_page(&mut self, ui: &mut Ui<'_>) {
         let t = ui.theme();
@@ -696,6 +780,9 @@ impl MitmApp {
         let mut activated_row: Option<usize> = None;
         let mut open_detail_settings = false;
         let mut toggle_clicked = false;
+        // 右键菜单要在 .first() 闭包结束后、借用释放后才能挂，
+        // 用 Copy 的 Response 把 table 的可点击区域传出闭包。
+        let mut table_response: Option<cpui::Response> = None;
 
         // 收起时只给标题栏留一条窄带；展开时才用保存的 detail_height。
         // 这样按钮的效果立即可见，也不会把保存的高度覆盖成收起后的窄带高度。
@@ -787,6 +874,7 @@ impl MitmApp {
                 }) {
                     table_hit = Some(i);
                 }
+                table_response = Some(table.response());
             })
             .second(|ui| {
                 let collapsed = self.detail_collapsed;
@@ -888,6 +976,10 @@ impl MitmApp {
             self.image_cache = current_key
                 .and_then(|id| self.flows.iter().find(|r| r.id == id))
                 .and_then(|r| decode_image(&r.image_bytes));
+        }
+        // 右键菜单挂在 table 的可点击区域上；必须在 resizable 闭包结束后调用。
+        if let Some(table) = table_response {
+            self.flow_context_menu(ui, &table);
         }
         if open_detail_settings {
             self.body_limits_draft = self.cfg.body_limits.clone();
